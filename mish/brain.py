@@ -383,7 +383,15 @@ class Brain:
         overhead = self._prompt_size(fitted)
         if overhead > budget:
             raise ValueError("Chat template leaves insufficient room for the reply")
-        # Give the actual question space before fitting a long system/context block.
+        # Preserve the whole request if it fits without system/context text.
+        request["content"] = original_request
+        if self._prompt_size(fitted) <= budget:
+            if system is not request:
+                restore_prefix(system, original_system)
+            return fitted
+
+        # An oversized request still shares the budget with the system instructions.
+        request["content"] = ""
         restore_prefix(request, original_request, overhead + (budget - overhead) // 2)
         if system is not request:
             restore_prefix(system, original_system)
@@ -2235,7 +2243,7 @@ class Settings:
         if key == "theme":
             return v if v in ("auto", "dark", "light") else None
         if key in ("eye", "bg"):
-            ok = isinstance(v, str) and HEX_RE.match(v) and v.lower() != "#000001"   # #000001 = window chroma key
+            ok = isinstance(v, str) and HEX_RE.fullmatch(v) and v.lower() != "#000001"   # #000001 = window chroma key
             return v.lower() if ok else None
         if key == "shape":
             return v if isinstance(v, str) and v in SHAPES else None

@@ -12,5 +12,8 @@ requests
 google-api-python-client
 google-auth-oauthlib
 
+# Headless test suite
+pytest
+
 # Install the CPU-only local LLM wheel separately so pip does not compile from source on Windows:
 # python -m pip install llama-cpp-python --only-binary=llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
