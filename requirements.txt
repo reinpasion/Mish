@@ -6,14 +6,11 @@ pywin32
 pystray
 windnd
 
-# Integrations (Blackboard + Google; legacy Microsoft/scheduler packages remain until v0.8.0 cleanup)
+# Integrations (Blackboard + Google)
 icalendar
 requests
 google-api-python-client
 google-auth-oauthlib
-apscheduler
-sqlalchemy
-msal
 
 # Install the CPU-only local LLM wheel separately so pip does not compile from source on Windows:
 # python -m pip install llama-cpp-python --only-binary=llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu

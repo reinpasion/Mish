@@ -1,4 +1,4 @@
-"""Brain: local GGUF loader with optional Ollama fallback, prompt shaping and reply cleanup.
+"""Brain: local GGUF loader, prompt shaping and reply cleanup.
 
 Split from the monolithic mish.pyw by split_mish.py; this package is now the source of truth.
 """
@@ -22,7 +22,6 @@ from pathlib import Path
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
-from importlib.util import find_spec
 from plyer import notification
 
 try:
@@ -57,8 +56,6 @@ from .config import (
     HW_POLL_S,
     IDLE_PAUSE,
     MODEL_GLOB,
-    OBSERVE_MAX,
-    OBSERVE_MIN,
     OPEN_RULE,
     PERSONA,
     PESTER_MAX,
@@ -67,8 +64,6 @@ from .config import (
     RULES,
     SCHEDULER_TICK,
     STRIKE_EVENTS,
-    VISION_KEEP_ALIVE,
-    VISION_MODEL,
     WINDOW_SWITCH_CHANCE,
     ANNOY_DONE_REWARD, ANNOY_NAG_STEP, ANNOYANCE_START,
     MOOD_FED_UP_AT, MOOD_IRRITATED_AT,
@@ -89,7 +84,6 @@ from .win_utils import (
     _tap_key,
     _type_text,
     bundle_dir,
-    capture_screen,
     clamp,
     fmt_due,
     fmt_dur,
@@ -242,15 +236,6 @@ class Brain:
         if self._heavy:
             state += ", heavy"
         return f"Brain: {self.want} | {self.context_window} tokens | {state}"
-
-    @staticmethod
-    def has_vision() -> bool:
-        if not VISION_MODEL:
-            return False
-        try:
-            return find_spec("ollama") is not None
-        except (ImportError, ValueError):
-            return False
 
     def _unload(self):
         llm, self.llm = self.llm, None
@@ -484,7 +469,6 @@ class Mish:
         self.focus_duration_min = FOCUS_DEFAULT_MIN   # length of the last started focus block
         self.pomo_cycle = None               # (work_min, break_min) when running a Pomodoro loop
         self.pomo_sessions = 0
-        self.observe_enabled = True
         self._nudges_paused = False
         self.strike_mode = False
         self.heavy_mode = False
@@ -1159,60 +1143,6 @@ class Mish:
                         self.ui.put_nowait(("say", text, expr))
         threading.Thread(target=work, daemon=True).start()
 
-    # ---- screen vision --------------------------------------------------------------
-    def _grab(self, hide_ui: bool = False):
-        if hide_ui:
-            self.ui.put(("hide",))
-            time.sleep(0.7)
-        title, _app = get_active_window_info()
-        img = capture_screen() if self.brain.has_vision() else None
-        if hide_ui:
-            self.ui.put(("show",))
-        return title, img
-
-    def describe(self, img: bytes | None, question: str | None = None) -> str:
-        if not img or not VISION_MODEL:
-            return ""
-        prompt = question or "Describe in 1 sentence what the user is doing."
-        try:
-            import ollama
-
-            with self.busy():
-                resp = ollama.chat(
-                    model=VISION_MODEL, stream=False, keep_alive=VISION_KEEP_ALIVE,
-                    messages=[{"role": "user", "content": prompt, "images": [img]}],
-                    options={"num_ctx": 2048, "num_predict": 100, "temperature": 0.2})
-            return re.sub(r"\s+", " ", resp["message"]["content"]).strip()
-        except Exception as e:
-            log("vision failed:", repr(e))
-            return ""
-
-    def ask_screen(self, question: str) -> str:
-        _title, img = self._grab(hide_ui=True)
-        return self.describe(img, question) or "I couldn't read the screen."
-
-    def observe(self, hide_ui: bool = False):
-        title, img = self._grab(hide_ui)
-        desc = self.describe(img)
-        self.store.add_activity(desc or f"Window: {title}")
-        return title, f"Window: {title}" + (f" | Screen: {desc}" if desc else "")
-
-    def observe_async(self, force: bool = False):
-        def work():
-            if self.stop_event.is_set() or self.strike_mode:
-                return
-            if not force:
-                title, app = get_active_window_info()
-                self.store.add_activity(f"Window: {title}")
-                line = self._ambient_line("observe", friendly_app_name(title, app))
-            else:
-                with self._inference_slot(wait=True) as acquired:
-                    if not acquired:
-                        return
-                    _title, line = self.observe()
-            self.say(line, expr="squint")
-        threading.Thread(target=work, daemon=True).start()
-
     # ---- focus, tasks, stats ----------------------------------------------------------
     def _timer_snapshot(self) -> tuple[str, float, float]:
         with self._mood_lock:
@@ -1449,7 +1379,7 @@ class Mish:
             return self.facts_text()
         if low in ("stats", "today"):
             return self.stats_text()
-        for handler in (self._cmd_hub, self._cmd_facts, self._cmd_focus, self._cmd_look, self._cmd_tasks):
+        for handler in (self._cmd_hub, self._cmd_facts, self._cmd_focus, self._cmd_tasks):
             reply = handler(text, low)
             if reply is not None:
                 return reply
@@ -1520,26 +1450,6 @@ class Mish:
             return self.start_focus(int(m.group(1) or FOCUS_DEFAULT_MIN), int(m.group(2) or BREAK_DEFAULT_MIN))
         m = re.fullmatch(r"(?:start\s+)?focus(?:\s+(\d{1,3}))?", low)
         return self.start_focus(int(m.group(1) or FOCUS_DEFAULT_MIN)) if m else None
-
-    def _cmd_look(self, text: str, low: str) -> str | None:
-        m = re.fullmatch(r"(?:observe|watch|glance)\s+(on|off)", low)
-        if m:
-            self.observe_enabled = m.group(1) == "on"
-            return f"Random screen glances {'ON' if self.observe_enabled else 'OFF'}."
-        m = re.fullmatch(r"(?:look|glance)(?:\s+(.+))?", text, re.I)
-        if not m:
-            return None
-        q = (m.group(1) or "").strip()
-        plain = q.lower() in ("", "now", "at my screen", "at the screen", "at screen")
-        if not plain and not self.brain.has_vision():
-            return None                                       # "look at this error..." is ordinary chat
-        with self._inference_slot(wait=True) as acquired:
-            if not acquired:
-                return ""
-            if plain:
-                _title, description = self.observe(hide_ui=True)
-                return description
-            return self.ask_screen(q)
 
     def _cmd_tasks(self, text: str, low: str) -> str | None:
         m = re.match(r"(?:add|todo|task)\s+(.+)", text, re.I)
@@ -1679,9 +1589,7 @@ class Mish:
             "focus": self._bang_focus,
             "sync": self._bang_sync,
             "bb": self._bang_bb,
-            "msid": self._bang_msid,
             "connect": self._bang_connect,
-            "mail": self._bang_mail,
             "dev": self._bang_dev,
         }
         handler = handlers.get(cmd)
@@ -1717,7 +1625,7 @@ class Mish:
 
     def _bang_sync(self, _arg: str) -> str:
         self.hub.sync_now_async(announce_empty=True)
-        return "Syncing Blackboard, Google & Microsoft..."
+        return "Syncing Blackboard & Google..."
 
     def _bang_bb(self, arg: str) -> str:
         if not arg:
@@ -1726,33 +1634,12 @@ class Mish:
         self.hub.sync_now_async(announce_empty=True)
         return "Saved Blackboard calendar link and started syncing!"
 
-    def _bang_msid(self, arg: str) -> str:
-        if not arg:
-            return "Usage: !msid <microsoft_client_id>"
-        self.hub.set_ms_client_id(arg)
-        return "Saved Microsoft Client ID. Run !connect microsoft to sign in."
-
     def _bang_connect(self, arg: str) -> str:
         target = arg.strip().lower()
         if target == "google":
             self.hub.connect_google_async()
             return "Opening Google sign-in in your browser..."
-        if target in ("microsoft", "ms", "outlook"):
-            self.hub.connect_microsoft_async()
-            return "Opening Microsoft sign-in in your browser..."
-        return "Usage: !connect google | !connect microsoft"
-    
-    def _bang_mail(self, arg: str) -> str:
-        parts = [p.strip() for p in arg.split("|")]
-        if len(parts) < 4:
-            return "Usage: !mail gmail|microsoft | to@email.com | Subject | Message body"
-        provider, to_addr, subj, body = parts[0], parts[1], parts[2], "|".join(parts[3:])
-        def work():
-            self.say(f"Sent email to {to_addr}." if self.hub.send_email_now(provider, to_addr, subj, body)
-                     else f"Failed to send via {provider} — check credentials.", expr="happy")
-
-        self._run_reply_work(work)
-        return ""
+        return "Usage: !connect google"
 
     def _bang_profile(self, arg: str) -> str:
         chosen = arg.strip().lower()
@@ -2166,14 +2053,6 @@ class Mish:
                     self.react_async("pester")
             except Exception as e:
                 log("pester_loop error:", repr(e))
-
-    def observe_loop(self):
-        while not self.stop_event.wait(random.randint(OBSERVE_MIN * 60, OBSERVE_MAX * 60)):
-            try:
-                if self.observe_enabled and not self.nudges_paused and idle_seconds() < IDLE_PAUSE:
-                    self.observe_async()
-            except Exception as e:
-                log("observe_loop error:", repr(e))
 
     def timer_loop(self):
         while True:

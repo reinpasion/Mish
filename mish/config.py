@@ -30,17 +30,13 @@ CONTEXT_CHARS_MAIN, CONTEXT_CHARS_LITE = 720, 420
 MODEL_GLOB = "*.gguf"
 
 
-VISION_MODEL = "moondream"       # screen vision needs Ollama; off in the standalone build
-VISION_KEEP_ALIVE = "5m"
-
-
 # ---- timing & behaviour ----
 REACTION_COOLDOWN = 45           # seconds between window-switch reactions
 
 
 AMBIENT_MIN_GAP = 90             # minimum seconds between any unsolicited popups
 BRAIN_IDLE_UNLOAD_S = 15 * 60    # release the auto-mode GGUF after 15m idle
-__version__ = "0.7.1"
+__version__ = "0.8.0-dev"
 DEFAULT_SETTINGS = {"dev": 0, "brain_mode": "auto", "brain_context": "main",
                     "profile": "neutral", "profile_auto": 1}
 HOTKEY_MOD = 0x0001 | 0x4000     # MOD_ALT | MOD_NOREPEAT
@@ -98,9 +94,6 @@ RENAG_INTERVAL = 5 * 60          # seconds between repeat nags for an overdue ta
 MAX_RENAGS = 3
 STATS_KEEP_DAYS = 14
 PESTER_MIN, PESTER_MAX = 7, 18   # minutes between unprompted interruptions
-OBSERVE_MIN, OBSERVE_MAX = 3, 8  # minutes between random screen glances
-OBSERVE_MAX_SIDE = 1024
-OBSERVE_WHOLE_DESKTOP = False
 ACTIVITY_KEEP = 40
 
 
@@ -119,7 +112,7 @@ HEAVY_ENTER_S = 8                # sustained pressure before unloading
 HEAVY_EXIT_S = 25                # sustained calm before auto can load again
 HW_POLL_S = 3
 DEFAULT_HEAVY = ["", ""]            # edit with !heavy add / remove
-AMBIENT_EVENTS = {"observe", "reminder", "slacking", "switch", "pester", "wake"}   # muted in heavy mode
+AMBIENT_EVENTS = {"reminder", "slacking", "switch", "pester", "wake"}   # muted in heavy mode
 ANNOYANCE_START = 15
 MOOD_IRRITATED_AT = 40           # tier "irritated" from here
 MOOD_FED_UP_AT = 80              # tier "fed_up" from here
@@ -206,11 +199,10 @@ HELP_TEXT = """Commands:
   tasks | done <n> | delete <n>
   remember <fact> | facts | forget <n>
   focus [min] | pomodoro [work] [break] | pause/resume/stop focus | stats
-  look [question] | watch on|off
   !open <app> | !apps | !alias <name> <path>
   !read <file> (or drop a file on me)
   !sys | !time | !clean | !brain [on|off|auto|main|lite] | !heavy
   !profile [work|neutral|chill|auto]"""
 
 
-BANG_HELP = "Commands: !sync, !bb, !connect, !mail, !msid, !open, !apps, !alias, !read, !sys, !time, !clean, !brain, !heavy, !profile, !focus, !clip2task, !ver, !dev"
+BANG_HELP = "Commands: !sync, !bb, !connect, !open, !apps, !alias, !read, !sys, !time, !clean, !brain, !heavy, !profile, !focus, !clip2task, !ver, !dev"

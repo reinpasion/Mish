@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import base64
 import json
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,7 +16,6 @@ if TYPE_CHECKING:
 SCOPES = [
     "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/gmail.send",
 ]
 
 
@@ -240,22 +237,3 @@ class GoogleSync:
             self._save_state()
         except Exception as e:
             log("google: gmail poll failed:", repr(e))
-
-    def send_email(self, to_addr: str, subject: str, body: str) -> bool:
-        creds = self._get_creds(interactive=False)
-        if not creds:
-            return False
-        try:
-            from googleapiclient.discovery import build
-
-            gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
-            msg = EmailMessage()
-            msg["To"] = to_addr
-            msg["Subject"] = subject
-            msg.set_content(body)
-            raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
-            gmail.users().messages().send(userId="me", body={"raw": raw}).execute()
-            return True
-        except Exception as e:
-            log("google: send_email failed:", repr(e))
-            return False

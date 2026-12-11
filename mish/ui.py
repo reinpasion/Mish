@@ -50,7 +50,6 @@ from .win_utils import (
 )
 from .brain import EYE_PRESETS, Mish
 from .store import task_due
-from . import voice
 
 # ---- easing curves: t runs 0 -> 1 ----------------------------------------------------
 def ease_in_cubic(t: float) -> float:
@@ -1492,7 +1491,7 @@ class CustomizeStudio(_HudPanel):
 
 
 class ConnectionsPanel(_HudPanel):
-    """MISH // CONNECTIONS: Blackboard, Google & Microsoft, on the shared themed widgets."""
+    """MISH // CONNECTIONS: Blackboard and Google on the shared themed widgets."""
     WIDTH = 360
 
     def __init__(self, parent, face):
@@ -1504,15 +1503,14 @@ class ConnectionsPanel(_HudPanel):
 
     def _snapshot(self) -> dict:
         try:
-            return {"bb": self.bb_entry.get(), "ms": self.ms_entry.get()}
+            return {"bb": self.bb_entry.get()}
         except Exception:
             return {}
 
     def _restore(self, snap: dict):
-        for key, ent in (("bb", self.bb_entry), ("ms", self.ms_entry)):
-            if key in snap:
-                ent.delete(0, "end")
-                ent.insert(0, snap[key])
+        if "bb" in snap:
+            self.bb_entry.delete(0, "end")
+            self.bb_entry.insert(0, snap["bb"])
 
     def _conn_card(self, parent, title_text):
         c = self.c
@@ -1529,7 +1527,7 @@ class ConnectionsPanel(_HudPanel):
     def _build(self, body):
         c, th, acc = self.c, self.face.theme, self.face.eye_col
         self._header(body, "Connections")
-        self.status_bar = tk.Label(body, text="Manage external calendars, mail & deadlines", bg=c["bg"], fg=c["muted"],
+        self.status_bar = tk.Label(body, text="Manage Blackboard & Google connections", bg=c["bg"], fg=c["muted"],
                                    font=("Segoe UI", 8), anchor="w")
         self.status_bar.pack(fill="x", padx=16, pady=(0, 8))
 
@@ -1543,12 +1541,6 @@ class ConnectionsPanel(_HudPanel):
         self.g_btn = PillButton(row, "Connect", self._toggle_google, th, acc, kind="primary", height=28, px=8.5, width=96)
         self.g_btn.pack(side="right")
 
-        _card, self.ms_badge, row = self._conn_card(body, "MICROSOFT (OUTLOOK + TO DO)")
-        self.ms_btn = PillButton(row, "Connect", self._toggle_ms, th, acc, kind="primary", height=28, px=8.5, width=96)
-        self.ms_btn.pack(side="right", padx=(8, 0))
-        well, self.ms_entry = self._input_well(row, ("Consolas", 8))
-        well.pack(side="left", fill="x", expand=True)
-
         foot = tk.Frame(body, bg=c["bg"])
         foot.pack(fill="x", padx=14, pady=(2, self.BOTTOM_PAD))
         PillButton(foot, "Sync All Now", self._sync_all, th, acc, kind="primary", height=28, bg=c["bg"]).pack(side="left")
@@ -1560,9 +1552,8 @@ class ConnectionsPanel(_HudPanel):
     def _fill_saved_fields(self):
         if self._status is None:
             return
-        for field, key in ((self.bb_entry, "bb_url"), (self.ms_entry, "ms_client_id")):
-            if not field.get() and self._status[key]:
-                field.insert(0, self._status[key])
+        if not self.bb_entry.get() and self._status["bb_url"]:
+            self.bb_entry.insert(0, self._status["bb_url"])
 
     def _note(self, text, color=None):
         self.status_bar.configure(text=text, fg=color or self.c["accent"])
@@ -1647,25 +1638,10 @@ class ConnectionsPanel(_HudPanel):
 
         self._run_hub_task(action)
 
-    def _toggle_ms(self):
-        cid = self.ms_entry.get().strip()
-
-        def action(hub):
-            if hub.status()["ms_connected"]:
-                if hub.disconnect_microsoft_async():
-                    return "Microsoft disconnect requested.", "amber"
-            elif not cid:
-                return "Paste your Azure App Client ID first.", "rose"
-            elif hub.connect_microsoft_async(cid):
-                return "Opening browser for Microsoft sign-in...", "accent"
-            return "A Microsoft account action is already running.", "amber"
-
-        self._run_hub_task(action)
-
     def _sync_all(self):
         def action(hub):
             hub.sync_now_async(announce_empty=True)
-            return "Syncing Blackboard, Google & Microsoft...", "accent"
+            return "Syncing Blackboard & Google...", "accent"
 
         self._run_hub_task(action)
 
@@ -1697,15 +1673,6 @@ class ConnectionsPanel(_HudPanel):
             else:
                 self.g_badge.configure(text="\u25cb NO CREDENTIALS.JSON", fg=c["muted"])
                 self._btn_state(self.g_btn, "Connect", "secondary")
-            if st["ms_connected"]:
-                self.ms_badge.configure(text="\u25cf SIGN-IN SAVED", fg=c["green"])
-                self._btn_state(self.ms_btn, "Disconnect", "danger")
-            elif st["ms_client_id"]:
-                self.ms_badge.configure(text="\u25cf READY TO SIGN IN", fg=c["amber"])
-                self._btn_state(self.ms_btn, "Connect", "primary")
-            else:
-                self.ms_badge.configure(text="\u25cb NO CLIENT ID", fg=c["muted"])
-                self._btn_state(self.ms_btn, "Connect", "primary")
         except tk.TclError:
             pass
 
@@ -1856,7 +1823,6 @@ class MishPanel(tk.Toplevel):
                                         anchor="w", font=("Segoe UI", 11))
             self.home_status.pack(fill="x", pady=(0, 10))
             for text, action in (("Chat", self.face.summon),
-                                 ("Look at Screen", lambda: self.face.mish.observe_async(force=True)),
                                  ("Stats", lambda: self.face.show_speech_bubble(self.face.mish.stats_text()))):
                 self._button(page, text, action).pack(anchor="w", pady=(0, 6))
             return page
@@ -2477,7 +2443,6 @@ class LayeredMishWindow:
         self.eyes.set_expression(pick_expression(text, hint), dur / 1000.0 * 0.9)
         self.eyes.start_talking(len(text))
         self.show_speech_bubble(text, dur)
-        voice.speak(text)
 
     def enable_file_drop(self):
         """Drop a text/code file on his face. Needs the small `windnd` package (pip install windnd)."""
@@ -3743,7 +3708,6 @@ class LayeredMishWindow:
         docked = self.docked()
         items = [
             ("Chat", "Alt+M", self.summon, False),
-            ("Look at Screen", "", lambda: self.mish.observe_async(force=True), False),
             ("Pop Out" if docked else "Tuck to Top Notch", "", self.pop_out if docked else self.tuck_to_top, False),
             ("Stats", "", lambda: self.show_speech_bubble(self.mish.stats_text()), False),
             None,
@@ -3938,7 +3902,6 @@ def _run_app():
 
 
     def quit_app(icon=None, _item=None):
-        voice.stop()
         hotkey.stop()
         mish.shutdown()
         if icon is not None:
@@ -3965,12 +3928,11 @@ def _run_app():
                 pystray.MenuItem(f"Start focus ({FOCUS_DEFAULT_MIN}m)", lambda i, it: mish.say(mish.start_focus(FOCUS_DEFAULT_MIN))),
                 pystray.MenuItem("Stop focus", lambda i, it: mish.say(mish.stop_focus())),
                 pystray.MenuItem("Focus status", lambda i, it: mish.say(f"Focus: {'ON' if mish.in_focus() else 'OFF'}")),
-                pystray.MenuItem("Look screen", lambda i, it: mish.observe_async(force=True)),
                 pystray.MenuItem("Exit", quit_app),
             ),
         )
 
-        for target in (mish.watcher_loop, mish.scheduler_loop, mish.timer_loop, mish.observe_loop, mish.pester_loop,
+        for target in (mish.watcher_loop, mish.scheduler_loop, mish.timer_loop, mish.pester_loop,
                        mish.hardware_loop):
             threading.Thread(target=target, daemon=True).start()
         hotkey.start()

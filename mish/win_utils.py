@@ -9,7 +9,6 @@ import os
 import sys
 import ast
 import ctypes
-import io
 import json
 import random
 import re
@@ -23,7 +22,7 @@ import win32process
 import ctypes.wintypes as _wt
 from pathlib import Path
 from datetime import date, datetime, timedelta
-from PIL import Image, ImageGrab
+from PIL import Image
 
 from .config import (
     ACTIVITY_KEEP,
@@ -34,8 +33,6 @@ from .config import (
     FILE_CHAR_LIMIT,
     FILE_READ_BYTES,
     MAX_RENAGS,
-    OBSERVE_MAX_SIDE,
-    OBSERVE_WHOLE_DESKTOP,
     RENAG_INTERVAL,
     SLACK_KEYWORDS,
     STATS_KEEP_DAYS,
@@ -316,32 +313,6 @@ def _type_text(text: str, delay: float = 0.04, focus_check=None) -> bool:
                 _key_event(0x10, up=True)
         time.sleep(delay)
     return True
-
-def capture_screen() -> bytes | None:
-    """PNG of the active window (or the whole desktop), shrunk for the vision model."""
-    try:
-        full = ImageGrab.grab(all_screens=True).convert("RGB")
-        img = full
-        if not OBSERVE_WHOLE_DESKTOP:
-            try:
-                hwnd = win32gui.GetForegroundWindow()
-                if hwnd and not win32gui.IsIconic(hwnd):
-                    l, t, r, b = win32gui.GetWindowRect(hwnd)
-                    ox = ctypes.windll.user32.GetSystemMetrics(76)
-                    oy = ctypes.windll.user32.GetSystemMetrics(77)
-                    l, r = max(l - ox, 0), min(r - ox, full.width)
-                    t, b = max(t - oy, 0), min(b - oy, full.height)
-                    if r - l > 200 and b - t > 150:
-                        img = full.crop((l, t, r, b))
-            except Exception:
-                pass
-        img.thumbnail((OBSERVE_MAX_SIDE, OBSERVE_MAX_SIDE))
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue()
-    except Exception as e:
-        log("screen capture failed:", repr(e))
-        return None
 
 
 # ---- reading files ------------------------------------------------------------

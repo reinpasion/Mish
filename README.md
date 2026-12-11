@@ -3,7 +3,7 @@
 Mish is a little desktop companion for Windows. He reacts to what you’re doing and can chat with you offline.
 
 - **Stay focused.** Start a focus timer or Pomodoro and choose how much Mish nudges you.
-- **Keep track of tasks.** Add to-dos, get deadline reminders, and sync with Blackboard, Google Calendar, or Microsoft To Do.
+- **Keep track of tasks.** Add to-dos, get deadline reminders, and sync deadlines from Blackboard and Google Calendar. Get alerts for upcoming Calendar events and priority Gmail.
 - **Ask for a hand.** Have Mish open an app, remember a detail, or summarize a file.
 
 Press **Alt+M** to open **Ask Mish**. Try `focus 25`, `open calculator`, or `help`.
@@ -23,7 +23,7 @@ You’ll need **64-bit Windows 11** and **Python 3.12**. For local chat, **8 GB 
 3. Put your `.gguf` file inside the `models` folder. You can use [MishV6](https://huggingface.co/reiHien/MishV6/tree/main) or another GGUF chat model compatible with `llama-cpp-python`.
 4. Double-click `mish.pyw` to start Mish.
 
-To link an account, right-click Mish and open **Connections**.
+Open **Connections** from MishPanel to add a Blackboard iCal feed or connect Google.
 
 ## Project layout
 
@@ -31,7 +31,7 @@ To link an account, right-click Mish and open **Connections**.
 |---|---|
 | `mish.pyw` | Starts the Windows desktop app |
 | `mish/` | Desktop UI, animations, commands, local chat, and storage |
-| `mish/integrations/` | Blackboard, Google, and Microsoft connections and scheduled jobs |
+| `mish/integrations/` | Blackboard and Google deadline sync, Calendar reminders, and Gmail alerts |
 | [`assets/`](assets/) | Project artwork |
 | `canned_lines.json` | Built-in reactions and fallback replies |
 | [`models/README.md`](models/README.md) | Where to put downloaded GGUF models |
