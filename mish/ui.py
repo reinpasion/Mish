@@ -37,12 +37,15 @@ from .eyes import (
 )
 from .win_utils import (
     _LayeredSurface,
-    _MONINFO,
     _U32,
     clamp,
+    cursor_pos,
+    enable_dpi_awareness,
     fmt_due,
     idle_seconds,
     log,
+    monitor_rect_for_hwnd,
+    monitor_rect_for_point,
     parse_when,
 )
 from .brain import EYE_PRESETS, Mish
@@ -65,18 +68,9 @@ def smoothstep(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _monitor_of(widget):
-    """(left, top, right, bottom) of the monitor a Tk window is on."""
-    try:
-        top = _U32.GetAncestor(widget.winfo_id(), 2) or widget.winfo_id()
-        mi = _MONINFO()
-        mi.cbSize = ctypes.sizeof(_MONINFO)
-        if _U32.GetMonitorInfoW(_U32.MonitorFromWindow(top, 2), ctypes.byref(mi)):
-            r = mi.rcMonitor
-            return r.left, r.top, r.right, r.bottom
-    except Exception:
-        pass
-    return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight()
+def _primary_rect() -> tuple[int, int, int, int]:
+    return 0, 0, _U32.GetSystemMetrics(0), _U32.GetSystemMetrics(1)
+
 
 THEMES = {
     "dark": dict(
@@ -132,13 +126,13 @@ class DynamicSpeechBubble(tk.Toplevel):
     FEATHER, SLIDE, ALPHA = 14, 10, 1.0          # FEATHER = shadow margin around the 14px card
     IN_S, OUT_S = 0.20, 0.18
 
-    def __init__(self, parent, text, duration=6000, accent="#00e6ff", bg="#111115", theme: dict | None = None):
-        super().__init__(parent)
+    def __init__(self, face, text, duration=6000, accent="#00e6ff", theme: dict | None = None):
+        super().__init__(face.root)
         self.withdraw()
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         self.configure(bg="#000000")
-        self._parent, self._closing, self._phase = parent, False, "in"
+        self._face, self._closing, self._phase = face, False, "in"
         self._k, self._k0 = 0.0, 1.0
         self._step_job = self._expire_after = None
         self._x = self._y = 0
@@ -209,17 +203,16 @@ class DynamicSpeechBubble(tk.Toplevel):
         return Image.alpha_composite(shadow, card.resize((w, h), Image.Resampling.LANCZOS))
 
     def _place_near(self):
-        p, F = self._parent, self.FEATHER
         w, h = self._img.size
-        l, t, r, b = _monitor_of(p)
-        px, py, pw, ph = p.winfo_x(), p.winfo_y(), p.winfo_width(), p.winfo_height()
-        cx = px + pw // 2
-        top, bottom = (py + 14, py + 98) if ph >= 100 else (py, py + ph)
-        self._above = top - h + F - 2 >= t + 4
-        self._y = top - h + F - 2 if self._above else bottom - F + 2
-        x = cx - 60 - F if cx < (l + r) // 2 else cx + 60 + F - w
+        l, t, r, b = self._face._monitor_rect()
+        left, top, right, bottom = self._face.visible_bounds()
+        cx = (left + right) // 2
+        feather = self.FEATHER
+        self._above = top - h + feather - 2 >= t + 4
+        y = top - h + feather - 2 if self._above else bottom - feather + 2
+        x = cx - 60 - feather if cx < (l + r) // 2 else cx + 60 + feather - w
         self._x = int(clamp(x, l + 4, max(l + 4, r - w - 4)))
-        self._y = int(clamp(self._y, t + 2, max(t + 2, b - h - 2)))
+        self._y = int(clamp(y, t + 2, max(t + 2, b - h - 2)))
 
     def update_position(self):
         """Stay attached to the parent while it is dragged, without touching the fade timer."""
@@ -327,7 +320,7 @@ class GhostMenu(tk.Toplevel):
         pad = 2 * shell._inset + 12                # was a hard-coded 18 (inset 3)
         w = max(inner.winfo_reqwidth() + pad, 232)
         h = inner.winfo_reqheight() + pad
-        l, t, r, b = bounds or (0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
+        l, t, r, b = bounds or monitor_rect_for_point(x, y) or _primary_rect()
         x = int(clamp(x, l + 4, max(l + 4, r - w - 4)))
         y = int(clamp(y, t + 4, max(t + 4, b - h - 4)))
         self.geometry(f"{w}x{h}+{x}+{y}")
@@ -342,22 +335,6 @@ class GhostMenu(tk.Toplevel):
         self.destroy()
         if cb:
             parent.after(30, cb)
-
-
-def _make_draggable(win, *handles):
-    """Drag a frameless window by any of the given handle widgets."""
-    st = {}
-
-    def press(e):
-        st["dx"], st["dy"] = e.x_root - win.winfo_x(), e.y_root - win.winfo_y()
-
-    def move(e):
-        if st:
-            win.geometry(f"+{e.x_root - st['dx']}+{e.y_root - st['dy']}")
-    for h in handles:
-        h.bind("<ButtonPress-1>", press, add="+")
-        h.bind("<B1-Motion>", move, add="+")
-        h.configure(cursor="fleur")
 
 
 def _hover_group(win, widgets, on, off):
@@ -2036,15 +2013,15 @@ class DevConsole(tk.Toplevel):
         self.cmd.bind("<Return>", self._submit)
 
     def _dock(self):
-        """Sit beside Mish (right side, or left if there is no room), clamped to his monitor."""
-        f = self.face
-        l, t, r, b = f._monitor_rect()
-        wx, wy = f._win_xy()
-        x = wx + f.root.winfo_width() + 12
-        if x + self.W > r:
-            x = max(l + 10, wx - self.W - 12)
-        y = int(clamp(wy, t + 10, max(t + 10, b - self.H - 60)))
-        self.geometry(f"{self.W}x{self.H}+{int(x)}+{y}")
+        """Sit beside the visible mascot or pill, clamped to its monitor."""
+        l, t, r, b = self.face._monitor_rect()
+        left, top, right, _ = self.face.visible_bounds()
+        x = right + 12
+        if x + self.W > r - 10:
+            x = left - self.W - 12
+        x = int(clamp(x, l + 10, max(l + 10, r - self.W - 10)))
+        y = int(clamp(top, t + 10, max(t + 10, b - self.H - 60)))
+        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
 
     # ---- output / commands ----
     def log(self, text: str):
@@ -2109,591 +2086,6 @@ class DevConsole(tk.Toplevel):
         except tk.TclError:
             pass
 
-class RobotFaceWindow:
-    P_SIZE = 4                 # screen pixels per "16-bit" pixel
-    MASK_KEY = "#000001"       # chroma-key colour that makes the squircle corners transparent
-    RADIUS = 24
-    FACE_CENTER = (108, 48)    # between the eyes, inside the window (for mouse-following)
-    SIZE = (240, 130)
-    FRAME_MS = 33
-
-    def __init__(self, root: tk.Tk, mish: Mish, ui_queue: queue.Queue, *, defer_start: bool = False):
-        self.root, self.mish, self.ui = root, mish, ui_queue
-        self.settings = mish.settings
-        self.eyes = ProfileEyeEngine()
-        self.active_bubble = None
-        self._bubble_is_timer = False
-        self._derive_theme()
-
-        root.title("Mish")
-        if not defer_start:
-            root.geometry(f"{self.SIZE[0]}x{self.SIZE[1]}+100+100")
-        root.configure(bg=self.MASK_KEY)
-        root.overrideredirect(True)
-        root.wm_attributes("-topmost", True)
-        root.wm_attributes("-transparentcolor", self.MASK_KEY)
-
-        self.canvas = tk.Canvas(root, bg=self.MASK_KEY, highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-
-        self.btn_gear = tk.Button(root, text="âš™", font=("Consolas", 9, "bold"), bd=0, relief="flat",
-                                  cursor="hand2", command=self.show_menu)
-        self.btn_gear.place(relx=0.88, rely=0.82, anchor="center", width=20, height=20)
-
-        self.menu = tk.Menu(root, tearoff=0)
-        self.menu.add_command(label="Chat", command=self.open_chat_dialog)
-        self.menu.add_command(label="Look at Screen", command=lambda: self.mish.observe_async(force=True))
-        self.menu.add_command(label="Stats", command=lambda: self.show_speech_bubble(self.mish.stats_text()))
-        self.menu.add_command(label="Open Mish Panel", command=self.open_mish_panel)
-        self.menu.add_separator()
-        self.menu.add_command(label="Exit", command=self.root.destroy)
-
-        # physics / drag
-        self.vel_x = self.vel_y = 0.0
-        self.last_pos_x = self.last_pos_y = 100
-        self.last_move_t = time.time()
-        self.shake_energy = 0.0
-        self.idle_t = 0.0
-        self.drag_x = self.drag_y = 0
-        self.press_root = (0, 0)
-        self.moved = False
-        self.poke_times: list[float] = []
-
-        # states
-        self.edge_hold_start = 0.0
-        self.strike_until = 0.0
-        self.is_scared = self.is_sleeping = self.is_held = False
-        self.is_listening = self.is_dizzy = False
-        self.errand = None                            # set while an !open errand is playing
-        self.zzz_frame = 0
-        self._last_cells = None
-
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        self.enable_file_drop()
-
-        self.apply_theme()
-        if not defer_start:
-            root.update()
-            self._start_ui()
-
-    def _start_ui(self):
-        self.last_pos_x, self.last_pos_y = self.root.winfo_x(), self.root.winfo_y()
-        self.last_move_t = time.time()
-        self.animate_loop()
-        self.poll()
-
-    # ---- errands: he dives off the bottom while Windows search runs, then springs back -----------
-    ERRAND_DIVE_S = 0.55         # wind-up hop + dive
-    ERRAND_RETURN_S = 0.70       # spring back
-    ERRAND_TIMEOUT_MS = 15000    # come back anyway if the search never reports
-
-    def _base_alpha(self) -> float:
-        return 0.3 if self.is_sleeping else self.settings["opacity"]
-
-    def _animate(self, seconds: float, frame, done=None):
-        """Call frame(t) with t running 0 -> 1 over `seconds`. Time-based, so a slow frame never makes it stutter."""
-        t0 = time.perf_counter()
-
-        def step():
-            t = min(1.0, (time.perf_counter() - t0) / seconds)
-            try:
-                frame(t)
-                if t < 1.0:
-                    self.root.after(12, step)
-                elif done:
-                    done()
-            except tk.TclError:                                    # window closed mid-animation
-                pass
-        step()
-
-    def start_errand(self, app: str):
-        """Hop up, dive off the bottom of the screen and fade out. The search starts as he drops out of sight."""
-        if self.errand:
-            return
-        x0, y0 = self.root.winfo_x(), self.root.winfo_y()
-        off_y = self.root.winfo_screenheight() + 12
-        hop, base = 16, self._base_alpha()
-        e = self.errand = {"x": x0, "y": y0, "app": app, "away": False, "ok": None,
-                           "launched": False, "returning": False}
-        self.vel_x = self.vel_y = 0.0
-        self.is_held = False
-        if self.active_bubble and self.active_bubble.winfo_exists():
-            self.active_bubble._close()                            # fades out instead of vanishing
-        self.eyes.set_expression("smug", 1.5)
-        self.eyes.blink_now(time.time(), 0.2)
-
-        def frame(t):
-            if t < 0.22:                                           # 1) anticipation: a quick hop up
-                y = y0 - hop * math.sin(math.pi / 2 * (t / 0.22))
-            else:                                                  # 2) the dive: speeds up toward the bottom
-                y = (y0 - hop) + (off_y - (y0 - hop)) * ease_in_cubic((t - 0.22) / 0.78)
-            self._place(x0, y, base * (1.0 - smoothstep((t - 0.6) / 0.4)))
-            if t >= 0.5 and not e["launched"]:                     # start typing while he is still dropping
-                e["launched"] = True
-                self.mish.do_os_search(app)
-
-        def done():
-            e["away"] = True
-            self._place(x0, off_y, 0.0)
-            self.root.after(self.ERRAND_TIMEOUT_MS, self._errand_timeout)
-            if e["ok"] is not None:                                # the search already finished
-                self._errand_return()
-        self._animate(self.ERRAND_DIVE_S, frame, done)
-
-    def errand_finished(self, ok: bool):
-        """The search thread is done. He comes back as soon as he is out of sight."""
-        e = self.errand
-        if not e:
-            return
-        e["ok"] = ok
-        if e["away"]:
-            self._errand_return()
-
-    def _errand_timeout(self):
-        e = self.errand
-        if e and e["away"] and not e["returning"]:
-            e["ok"] = bool(e["ok"])
-            self._errand_return()
-
-    def _errand_return(self):
-        """Spring back up from below the screen to exactly where he was, with a small overshoot."""
-        e = self.errand
-        if not e or e["returning"]:
-            return
-        e["returning"] = True
-        x0, y0, app, ok = e["x"], e["y"], e["app"], e["ok"]
-        off_y = self.root.winfo_screenheight() + 12
-        base, top = self._base_alpha(), min(e["y"], 0)
-        self.root.lift()
-        self.eyes.set_expression("happy" if ok else "sad", 2.2)
-
-        def frame(t):
-            y = off_y + (y0 - off_y) * ease_out_back(t)
-            self._place(x0, max(y, top), base * smoothstep(t / 0.35))
-
-        def done():
-            self._place(x0, y0, base)
-            self.errand = None
-            self.eyes.blink_now(time.time(), 0.2)
-            self.speak(f"Submitted a Windows search for {app}." if ok else f"I couldn't search for {app}.",
-                       "happy" if ok else "sad")
-        self._animate(self.ERRAND_RETURN_S, frame, done)
-
-    # ---- theme -----------------------------------------------------------------------
-    def _derive_theme(self):
-         s = self.settings
-         self.theme = get_theme(s["theme"])
-         self.bg, self.eye_col = s["bg"], s["eye"]
-         self.panel = _rgb_hex(_mix(_hex_rgb(self.bg), (255, 255, 255), 0.07))
-
-    def _eye_profile_mood(self) -> tuple[str, int]:
-        with self.mish._mood_lock:
-            return self.mish.active_profile, self.mish.annoyance
-
-    def _effective_eye_shape(self, profile_mood: tuple[str, int] | None = None) -> str:
-        profile, annoyance = profile_mood if profile_mood is not None else self._eye_profile_mood()
-        saved = self.settings["shape"]
-        return effective_eye_shape(saved, annoyance, is_eye_shape_pinned(saved), profile=profile)
-
-    def apply_theme(self):
-        """Apply Settings to the window, eyes, gear button, menu and bubbles. Safe to call any time."""
-        self._derive_theme()
-        s = self.settings
-        self.eyes.configure(color=self.eye_col, mood=s["mood"], shape=self._effective_eye_shape())
-        self.draw_squircle_background()
-        self.canvas.tag_lower("bg_squircle")                  # keep the background behind the eye pixels
-        self.btn_gear.configure(bg=self.panel, fg=self.eye_col, activebackground=self.eye_col, activeforeground=self.bg)
-        self.menu.configure(bg=self.panel, fg=self.eye_col, activebackground=self.eye_col, activeforeground=self.bg)
-        self.root.wm_attributes("-alpha", 0.3 if self.is_sleeping else s["opacity"])
-        self._last_cells = None                               # force a redraw
-        self._retheme_panels()
-
-    def _retheme_panels(self):
-        """Re-skin any open HUD panel when the theme (Light/Dark) or the accent colour actually changed."""
-        key = (self.theme["name"], self.eye_col)
-        old = getattr(self, "_panel_key", None)
-        self._panel_key = key
-        if old is None or old == key:
-            return
-        win = getattr(self, "mish_win", None)
-        if win is not None and win.winfo_exists():
-            win.after_idle(win.rebuild)
-
-    def draw_squircle_background(self):
-        """Rounded-corner background; the corners use the chroma-key colour so the desktop shows through."""
-        c, (w, h), r = self.canvas, self.SIZE, self.RADIUS
-        c.delete("bg_squircle")
-        kw = dict(outline="", tags="bg_squircle")
-        c.create_rectangle(r, 0, w - r, h, fill=self.bg, **kw)
-        c.create_rectangle(0, r, w, h - r, fill=self.bg, **kw)
-        for x0, y0 in ((0, 0), (w - 2 * r, 0), (0, h - 2 * r), (w - 2 * r, h - 2 * r)):
-            c.create_oval(x0, y0, x0 + 2 * r, y0 + 2 * r, fill=self.bg, **kw)
-        arc = dict(style="arc", outline=self.panel, width=2, tags="bg_squircle")
-        c.create_arc(0, 0, 2 * r, 2 * r, start=90, extent=90, **arc)
-        c.create_arc(w - 2 * r, 0, w, 2 * r, start=0, extent=90, **arc)
-        c.create_arc(0, h - 2 * r, 2 * r, h, start=180, extent=90, **arc)
-        c.create_arc(w - 2 * r, h - 2 * r, w, h, start=270, extent=90, **arc)
-        line = dict(fill=self.panel, width=2, tags="bg_squircle")
-        c.create_line(r, 0, w - r, 0, **line)
-        c.create_line(r, h, w - r, h, **line)
-        c.create_line(0, r, 0, h - r, **line)
-        c.create_line(w, r, w, h - r, **line)
-
-    def open_mish_panel(self, section=None):
-        win = getattr(self, "mish_win", None)
-        if win is None or not win.winfo_exists():
-            win = self.mish_win = MishPanel(self, section or "Home")
-        else:
-            win.show_section(section)
-        win.deiconify()
-        win.lift()
-        win.focus_set()
-
-    def open_tasks(self):
-        self.open_mish_panel("Tasks")
-
-    def open_connections(self):
-        self.open_mish_panel("Connections")
-
-    def open_customize(self):
-        self.open_mish_panel("Settings")
-
-    def open_dev_console(self):
-        win = getattr(self, "dev_win", None)
-        try:
-            if win is not None and win.winfo_exists():
-                win.lift()
-                return
-        except tk.TclError:
-            pass
-        self.dev_win = DevConsole(self)
-
-    def close_dev_console(self):
-        win = getattr(self, "dev_win", None)
-        try:
-            if win is not None and win.winfo_exists():
-                win.destroy()
-        except tk.TclError:
-            pass
-        self.dev_win = None
-
-    def dev_out(self, text: str):
-        win = getattr(self, "dev_win", None)
-        try:
-            if win is not None and win.winfo_exists():
-                win.log(text)
-        except tk.TclError:
-            pass
-
-    # ---- speech bubbles, menu, chat box -------------------------------------------------
-    def show_speech_bubble(self, text: str, duration: int | None = None, timer: bool = False):
-        if self.active_bubble and self.active_bubble.winfo_exists():
-            self.active_bubble.destroy()
-        self._bubble_is_timer = timer
-        self.active_bubble = DynamicSpeechBubble(self.root, text, duration or speech_duration_ms(text),
-                                                 accent=self.eye_col, bg=self.panel, theme=self.theme)
-
-    def clear_timer_bubble(self):
-        if self._bubble_is_timer:
-            if self.active_bubble and self.active_bubble.winfo_exists():
-                self.active_bubble.destroy()
-            self._bubble_is_timer = False
-            if getattr(self, "_mode", "float") == "island":
-                self.collapse_island()
-
-    def show_timer_bubble(self, minutes: int, seconds: int, phase: str = "work"):
-        """Live 1s focus/break countdown. Never covers speech; updates in-place without flickering."""
-        if self.active_bubble and self.active_bubble.winfo_exists() and not self._bubble_is_timer:
-            return
-        icon = "" if phase == "work" else ""
-        tag = "Focus" if phase == "work" else "Break"
-        label = f"{icon} {tag}: {minutes:02d}:{seconds:02d}"
-        if self._bubble_is_timer and self.active_bubble and self.active_bubble.winfo_exists():
-            for w in self.active_bubble.winfo_children():
-                for child in w.winfo_children():
-                    if isinstance(child, tk.Label):
-                        child.configure(text=label)
-                        return
-        self.show_speech_bubble(label, duration=3000, timer=True)
-
-    def speak(self, text: str, hint: str | None = None):
-        """Bubble + the face that matches his words + a talking pulse."""
-        dur = speech_duration_ms(text)
-        self.eyes.set_expression(pick_expression(text, hint), dur / 1000.0 * 0.9)
-        self.eyes.start_talking(len(text))
-        self.show_speech_bubble(text, dur)
-        voice.speak(text)
-
-    def open_chat_dialog(self):
-        existing = getattr(self, "_chat_dlg", None)
-        if existing is not None:
-            try:
-                if existing.winfo_exists():
-                    existing.destroy()
-                    return
-            except tk.TclError:
-                pass
-        if self.mish.strike_mode:
-            self.mish.react_async("strike_chat", extra="they tried to open the chat box")
-            return
-        dlg = self._chat_dlg = tk.Toplevel(self.root)
-        dlg.configure(bg=self.bg)
-        dlg.overrideredirect(True)
-        dlg.attributes("-topmost", True)
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        px = clamp(self.root.winfo_x() + (self.root.winfo_width() // 2) - 140, 10, sw - 290)
-        py = self.root.winfo_y() + self.root.winfo_height() + 5
-        if py + 75 > sh:
-            py = max(10, self.root.winfo_y() - 75)
-        dlg.geometry(f"280x70+{int(px)}+{int(py)}")
-
-        entry = tk.Entry(dlg, bg=self.panel, fg=self.eye_col, insertbackground=self.eye_col,
-                         font=("Consolas", 10), relief="flat")
-        entry.pack(fill="x", padx=8, pady=16, ipady=4)
-        entry.focus_force()
-        entry.bind("<Escape>", lambda e: dlg.destroy())
-
-        self.is_listening = True                              # he looks down at the box while it is open
-        dlg.bind("<Destroy>", lambda e: setattr(self, "is_listening", False) if e.widget is dlg else None)
-
-        def send(_=None):
-            txt = entry.get().strip()
-            dlg.destroy()
-            if txt:
-                threading.Thread(target=self.mish.handle_user_input, args=(txt,), daemon=True).start()
-
-        entry.bind("<Return>", send)
-        dlg.bind("<FocusOut>", lambda e: dlg.destroy())
-
-    # ---- file drop ---------------------------------------------------------------------
-    def enable_file_drop(self):
-        """Drop a text/code file on his face. Needs the small `windnd` package (pip install windnd)."""
-        try:
-            import windnd
-        except ImportError:
-            log("windnd not installed: file drop disabled (use !read <file> instead)")
-            return
-
-        def on_drop(files):
-            paths = [f.decode("utf-8", "replace") if isinstance(f, bytes) else str(f) for f in files]
-            self.eyes.set_expression("curious", 1.2)
-            self.mish.handle_files(paths, use_llm=False)
-        try:
-            windnd.hook_dropfiles(self.root, func=on_drop, force_unicode=True)
-        except Exception as e:
-            log("file drop hook failed:", repr(e))
-
-    # ---- drawing -------------------------------------------------------------------------
-
-    def render_16bit_eyes(self):
-        now = time.time()
-        try:
-            pointer = self.root.winfo_pointerxy()
-        except tk.TclError:
-            pointer = None
-        face = (self.root.winfo_x() + self.FACE_CENTER[0], self.root.winfo_y() + self.FACE_CENTER[1])
-        inertia = (0.0, 0.0) if self.is_sleeping else (
-            clamp(-self.vel_x * 0.12, -4, 4), clamp(-self.vel_y * 0.12, -3, 3))
-        profile_mood = self._eye_profile_mood()
-        profile, annoyance = profile_mood
-        self.eyes.update(now, {
-            "strike": self.mish.strike_mode, "sleeping": self.is_sleeping, "scared": self.is_scared,
-            "dizzy": self.is_dizzy, "held": self.is_held, "thinking": self.mish.thinking_visible,
-            "listening": self.is_listening, "focus": self.mish.in_focus(), "idle_t": self.idle_t,
-            "profile": profile, "annoyance": annoyance, "mood_tier": annoyance_tier(annoyance),
-            "shape_pinned": is_eye_shape_pinned(self.settings["shape"]),
-            "pointer": pointer, "face": face, "inertia": inertia,
-        })
-        self.eyes.configure(shape=self._effective_eye_shape(profile_mood))
-        cells = self.eyes.cells(now)
-        mask = self.eyes.mask_spec(now)
-        if mask and mask[2] == "sleeping":
-            self.add_zzz(cells)
-        self.draw_cells(cells)
-
-    def add_zzz(self, cells: dict):
-        """Floating "Zzz" on whichever upper corner is away from the screen edge."""
-        start_x = 4 if self.root.winfo_x() > self.root.winfo_screenwidth() // 2 else 48
-        self.zzz_frame = (self.zzz_frame + 1) % 120
-        big_y = 6 + int(math.sin(self.zzz_frame * 0.15) * 3)
-        small_y = 1 + int(math.sin(self.zzz_frame * 0.15 + 1.2) * 2)
-        zc = self.eyes.hex_color()
-        for r, row in enumerate(("###", ".#.", "###")):
-            for c, ch in enumerate(row):
-                if ch == "#":
-                    cells[(start_x + c, big_y + r)] = zc
-                    cells[(start_x + c + 5, small_y + r)] = zc
-
-    # ---- physics and states ---------------------------------------------------------------
-    def update_physics(self):
-        now = time.time()
-        dt = max(now - self.last_move_t, 0.001)
-        cur_x, cur_y = self.root.winfo_x(), self.root.winfo_y()
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-
-        if self.errand:                                       # scripted movement is not being shaken, and the
-            self.vel_x = self.vel_y = self.shake_energy = 0.0  # screen edge is where he is meant to go
-            self.last_pos_x, self.last_pos_y, self.last_move_t = cur_x, cur_y, now
-            self.is_scared, self.edge_hold_start = False, 0.0
-            return
-        vx, vy = (cur_x - self.last_pos_x) / dt, (cur_y - self.last_pos_y) / dt
-        self.vel_x += (vx - self.vel_x) * 0.25
-        self.vel_y += (vy - self.vel_y) * 0.25
-
-        if math.hypot(vx - self.vel_x, vy - self.vel_y) > 2500:       # shaking him dizzy
-            self.shake_energy += 1.0
-            if self.shake_energy > 4.0 and not self.is_dizzy and not self.mish.strike_mode:
-                self.trigger_dizzy_state()
-        else:
-            self.shake_energy = max(0.0, self.shake_energy - 0.1)
-        self.last_pos_x, self.last_pos_y, self.last_move_t = cur_x, cur_y, now
-
-        idle_t = self.idle_t = idle_seconds()                          # falls asleep when you leave
-        if idle_t >= AUTO_SLEEP_TIMEOUT and not self.is_sleeping and not self.mish.strike_mode:
-            self.is_sleeping = True
-            self.root.wm_attributes("-alpha", 0.3)
-        elif idle_t < AUTO_SLEEP_TIMEOUT and self.is_sleeping:
-            self.is_sleeping = False
-            self.root.wm_attributes("-alpha", self.settings["opacity"])
-            self.mish.react_async("wake")
-
-        off_edge = cur_x < -20 or cur_x > sw - 180 or cur_y < -20 or cur_y > sh - 90   # scared at the screen edge
-        if off_edge and not self.mish.strike_mode:
-            self.is_scared = True
-            if self.edge_hold_start == 0.0:
-                self.edge_hold_start = now
-                self.mish.react_async("scared")
-            elif now - self.edge_hold_start > 6.0:
-                self.trigger_strike_mode()
-        else:
-            self.is_scared = False
-            self.edge_hold_start = 0.0
-
-        if self.mish.strike_mode and now > self.strike_until:
-            self.mish.strike_mode = False
-            self.mish.react_async("strike_end")
-
-    def snap_to_center_punish(self, window_name: str):
-        """Focus mode: jump to the middle of the screen and demand that the distraction be closed."""
-        w, h = self.SIZE
-        self.root.geometry(f"+{self.root.winfo_screenwidth() // 2 - w // 2}+{self.root.winfo_screenheight() // 2 - h // 2}")
-        self.root.deiconify()
-        self.root.lift()
-        self.root.focus_force()
-        threading.Thread(target=self.mish.focus_punish_say, args=(window_name,), daemon=True).start()
-
-    def trigger_dizzy_state(self):
-        self.is_dizzy = True
-        self.mish.react_async("dizzy")
-
-        def recover():
-            self.is_dizzy = False
-            self.ui.put(("expr", "sad", 2.5))                   # the "never again" look
-        self.root.after(3000, recover)
-
-    def trigger_strike_mode(self):
-        self.is_scared = False
-        self.mish.strike_mode = True
-        self.strike_until = time.time() + 60.0
-        self.mish.react_async("strike_start")
-
-    def animate_loop(self):
-        started = time.perf_counter()
-        try:
-            self.update_physics()
-            self.render_16bit_eyes()
-        except Exception as e:
-            log("animate_loop error:", repr(e))
-        spent_ms = (time.perf_counter() - started) * 1000
-        self.root.after(max(1, int(self.FRAME_MS - spent_ms)), self.animate_loop)
-
-    # ---- mouse -----------------------------------------------------------------------------
-    def on_press(self, event):
-        if self.errand:
-            return
-        self.drag_x, self.drag_y = event.x, event.y
-        self.press_root = (event.x_root, event.y_root)
-        self.moved = False
-
-    def on_drag(self, event):
-        if self.errand:
-            return
-        if not self.moved:
-            if math.hypot(event.x_root - self.press_root[0], event.y_root - self.press_root[1]) < 5:
-                return                                          # still just a click
-            self.moved = True
-            self.is_held = True                                 # picked up -> worried eyes
-        self.root.geometry(f"+{self.root.winfo_x() + event.x - self.drag_x}+{self.root.winfo_y() + event.y - self.drag_y}")
-        if self.active_bubble and self.active_bubble.winfo_exists():
-            self.active_bubble.update_position()
-
-    def on_release(self, event):
-        if self.errand:
-            return
-        if self.is_held:
-            self.is_held = False
-            self.eyes.set_expression("happy", 1.4)              # relief at being put down
-        elif not self.moved:
-            self.poke()
-
-    def poke(self):
-        if self.mish.strike_mode:
-            return
-        now = time.time()
-        self.poke_times = [t for t in self.poke_times if now - t < 6.0] + [now]
-        n = len(self.poke_times)
-        self.eyes.set_expression("angry" if n >= 5 else "squint" if n >= 3 else "surprised", 2.0)
-        self.mish.react_async("poke", extra=f"poked {n} time{'s' if n > 1 else ''} in the last few seconds")
-
-    # ---- messages from the worker threads --------------------------------------------------------
-    def poll(self):
-        try:
-            while True:
-                item = self.ui.get_nowait()
-                kind = item[0]
-                if kind == "quit":
-                    self.root.destroy()
-                    return
-                try:
-                    if kind == "say":
-                        self.speak(item[1], item[2] if len(item) > 2 else None)
-                    elif kind == "chat_done":
-                        item[1]()
-                    elif kind == "errand_start":
-                        self.start_errand(item[1])
-                    elif kind == "errand_done":
-                        self.errand_finished(bool(item[1]))
-                    elif kind == "expr":
-                        self.eyes.set_expression(item[1], item[2] if len(item) > 2 else 2.0)
-                    elif kind == "timer":
-                        self.show_timer_bubble(item[1], item[2], item[3] if len(item) > 3 else "work")
-                    elif kind == "timer_clear":
-                        self.clear_timer_bubble()
-                    elif kind == "focus_punish":
-                        self.snap_to_center_punish(item[1])
-                    elif kind == "show":
-                        self.root.deiconify()
-                    elif kind == "hide":
-                        self.root.withdraw()
-                    elif kind == "summon":
-                        self.summon()
-                    elif kind == "connections":
-                        self.open_connections()
-                    elif kind == "connections_result":
-                        panel, status, note = item[1:]
-                        if panel.winfo_exists():
-                            panel._receive_result(status, note)
-                    elif kind == "dev_panel":
-                        self.open_dev_console() if item[1] else self.close_dev_console()
-                    elif kind == "dev_out":
-                        self.dev_out(item[1])
-                except Exception as e:
-                    log("ui event failed:", kind, repr(e))
-        except queue.Empty:
-            pass
-        self.root.after(150, self.poll)
 
 _SS = 4                                         # supersampling factor
 _FONT_CACHE = OrderedDict()
@@ -2820,9 +2212,12 @@ def _mmss(secs: float) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
-class LayeredMishWindow(RobotFaceWindow):
-    """RobotFaceWindow rendered through UpdateLayeredWindow, plus the top handle and Dynamic Island."""
+class LayeredMishWindow:
+    """Floating mascot, top handle and Dynamic Island on a single layered HWND."""
 
+    SIZE, DOCK_CANVAS = (240, 130), (408, 160)
+    FRAME_MS = 33
+    ERRAND_DIVE_S, ERRAND_RETURN_S, ERRAND_TIMEOUT_MS = 0.55, 0.70, 15000
     HANDLE, HANDLE_WIDE = (150, 22), (212, 28)       # notch: resting / hovered
     HANDLE_EYE_SCALE, ISLAND_EYE_SCALE = 0.33, 0.38
     SLEEP_MASK_SIZE = (116, 40)
@@ -2830,88 +2225,372 @@ class LayeredMishWindow(RobotFaceWindow):
     ISLAND_W, ISLAND_MIN_H, ISLAND_MAX_LINES = 368, 56, 6
     ISLAND_Y, DOCK_Y, DOCK_ZONE_Y, PULL_DY = 8, 18, 30, 14
     BODY_RECT, BODY_PAD = (48, 12, 192, 92), 4       # obsidian squircle inside the 240x130 window
-    HIT_RECT = BODY_RECT                             # the opaque body is the hit area; the rest is click-through
     GEAR_RECT = (164, 62, 184, 82)                   # shown on hover only
     FACE_CENTER = (120, 44)
     TEXT_COL, ISLAND_FONT_PX, LINE_H = (248, 250, 252), 13, 18
     _eye_cache, _body_cache = {}, {}
     _halo_cache, _status_cache, _gear_cache = OrderedDict(), OrderedDict(), OrderedDict()
-    _st = None
-    _notch_wide = False
 
     # ------------------------------------------------------------------ setup
-    def __init__(self, root, mish, ui_queue):
-        # everything the first animate_loop() tick (inside super().__init__) may touch
+    def __init__(self, root: tk.Tk, mish: Mish, ui_queue: queue.Queue):
+        self.root, self.mish, self.ui = root, mish, ui_queue
+        self.settings = mish.settings
+        self.eyes = ProfileEyeEngine()
+        self.active_bubble = None
+        self._bubble_is_timer = False
+
+        self.vel_x = self.vel_y = 0.0
+        self.shake_energy = self.idle_t = 0.0
+        self.moved = False
+        self.poke_times: list[float] = []
+        self.edge_hold_start = self.strike_until = 0.0
+        self.is_scared = self.is_sleeping = self.is_held = False
+        self.is_listening = self.is_dizzy = False
+        self.errand = None
+
         self._sf = _LayeredSurface()
         self._frame_buffers = {}
         self._shell_cache = OrderedDict()
         self._isl_cache = OrderedDict()
-        self._alpha = float(mish.settings["opacity"])
-        self._mode = "float"                         # logical mode: float | handle | island
-        self._g = dict(w=float(self.SIZE[0]), h=float(self.SIZE[1]), r=float(self.RADIUS), flat=0.0)
-        self._wt = dict(body=1.0, island=0.0, handle=0.0)
-        self._cells: dict = {}
-        self._dirty = True
+        self._alpha = float(self.settings["opacity"])
+        self._mode = self._dock_view = "handle"
+        self._notch_wide = False
+        self._last_sys_check = 0.0
+        self._st = None
         self._frame_ready = False
+        self._invalidate()
+
         self._anim_tok = 0
-        self._anim_on = False
+        self._anim_on = self._tucking = False
         self._dock_mon = None
         self._summoned_chat: dict[str, int] | None = None
         self._speech_revision = 0
-        self._float_target = (100, 100)
-        self._isl = None                             # island layout dict while a message is showing
-        self._isl_after = None
-        self._isl_end = 0.0
-        self._timer_mute_until = 0.0
+        self._isl = self._isl_after = None
+        self._isl_end = self._timer_mute_until = 0.0
         self._press = None
         self._pulled = False
-        self._near_top = False
-        self._orig_wma = root.wm_attributes
-        self._last_sys_check = 0.0
-        root.wm_attributes = self._wma_proxy         # Tk must never touch -alpha / -transparentcolor
-        super().__init__(root, mish, ui_queue, defer_start=True)
 
-        self.canvas.pack_forget()                    # the old Tk-drawn widgets are replaced by the bitmap
-        self.btn_gear.place_forget()
+        root.title("Mish")
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
         for seq, fn in (("<ButtonPress-1>", self._ev_press), ("<B1-Motion>", self._ev_drag),
                         ("<ButtonRelease-1>", self._ev_release), ("<Button-3>", self._ev_right),
-                        ("<Motion>", self._ev_motion), ("<Map>", lambda e: self._invalidate())):
+                        ("<Motion>", self._ev_motion), ("<Map>", self._ev_map)):
             root.bind(seq, fn, add="+")
-        self.apply_theme()
         root.bind("<Destroy>", lambda e: self._sf.free() if e.widget is root else None, add="+")
+        self.apply_theme()
         self._prepare_startup_dock()
+        self.enable_file_drop()
         root.after(0, self._start_ui)
         if self.settings.get("dev", 0) == 1:
             root.after(600, self.open_dev_console)
 
     def _prepare_startup_dock(self):
-        """Upload the first handle frame while the root is still withdrawn."""
-        self._dock_mon = _monitor_of(self.root)
-        self._mode = "handle"
-        target = self._target(self._mode)
-        self._g = {key: target[key] for key in ("w", "h", "r", "flat")}
-        self._wt = self._weights(self._mode)
-        x, y = target["x"], target["y"]
-        self.root.geometry(f"{int(target['w'])}x{int(target['h'])}+{x}+{y}")
-        self.root.update_idletasks()
+        """Upload the first handle frame while the root is withdrawn."""
+        self._dock_mon = monitor_rect_for_point(0, 0) or _primary_rect()
+        self._g = self._target("handle")
+        x, y = self._dock_xy()
+        self._sync_tk_geometry(x, y, *self.DOCK_CANVAS)
+        # Tk creates the top-level wrapper during the geometry sync.
+        self._sf.attach(self.root)
         self.render_16bit_eyes(present=False)
         self._compose()
-        if not self._apply(x, y):
+        if not self._apply():
             raise RuntimeError("Could not present Mish's docked startup frame")
 
-    def _wma_proxy(self, *a, **kw):
-        """Intercept the two Tk attributes that fight with UpdateLayeredWindow; everything else passes through."""
-        if a and a[0] in ("-alpha", "-transparentcolor"):
-            if a[0] == "-alpha":
-                if len(a) == 1:
-                    return self._alpha
-                self._alpha = clamp(float(a[1]), 0.0, 1.0)
-                if self._frame_ready:
-                    self._apply()
-            elif len(a) == 1:
-                return ""
-            return None
-        return self._orig_wma(*a, **kw)
+    def _start_ui(self):
+        self.last_pos_x, self.last_pos_y = self._win_xy()
+        self.last_move_t = time.time()
+        self.animate_loop()
+        self.poll()
+
+    def _animate(self, seconds: float, frame, done=None, *, token=None, frame_ms=12):
+        """Run a time-based animation on the Tk thread."""
+        t0 = time.perf_counter()
+
+        def step():
+            if token is not None and token != self._anim_tok:
+                return
+            started = time.perf_counter()
+            t = min(1.0, (started - t0) / seconds) if seconds > 0 else 1.0
+            try:
+                frame(t)
+                if t < 1.0:
+                    spent_ms = (time.perf_counter() - started) * 1000
+                    self.root.after(max(1, int(frame_ms - spent_ms)), step)
+                elif done:
+                    done()
+            except tk.TclError:
+                pass
+
+        step()
+
+    def start_errand(self, app: str):
+        """Hop up, dive off the bottom of the screen and fade out. The search starts as he drops out of sight."""
+        if self.errand:
+            return
+        self._interrupt_dock_motion()
+        x0, y0 = self._win_xy()
+        _, mon_top, _, mon_bottom = self._monitor_rect()
+        off_y = mon_bottom + 12
+        hop, base = 16, self._base_alpha()
+        e = self.errand = {"x": x0, "y": y0, "app": app, "away": False, "ok": None,
+                           "launched": False, "returning": False, "mon_top": mon_top}
+        self.vel_x = self.vel_y = 0.0
+        self.is_held = False
+        self._press = None
+        if self.active_bubble and self.active_bubble.winfo_exists():
+            self.active_bubble._close()                            # fades out instead of vanishing
+        self.eyes.set_expression("smug", 1.5)
+        self.eyes.blink_now(time.time(), 0.2)
+
+        def frame(t):
+            if t < 0.22:                                           # 1) anticipation: a quick hop up
+                y = y0 - hop * math.sin(math.pi / 2 * (t / 0.22))
+            else:                                                  # 2) the dive: speeds up toward the bottom
+                y = (y0 - hop) + (off_y - (y0 - hop)) * ease_in_cubic((t - 0.22) / 0.78)
+            self._place(x0, y, base * (1.0 - smoothstep((t - 0.6) / 0.4)))
+            if t >= 0.5 and not e["launched"]:                     # start typing while he is still dropping
+                e["launched"] = True
+                self.mish.do_os_search(app)
+
+        def done():
+            e["away"] = True
+            self.root.after(self.ERRAND_TIMEOUT_MS, self._errand_timeout, e)
+            if e["ok"] is not None:                                # the search already finished
+                self._errand_return()
+        self._animate(self.ERRAND_DIVE_S, frame, done)
+
+    def errand_finished(self, ok: bool):
+        """The search thread is done. He comes back as soon as he is out of sight."""
+        e = self.errand
+        if not e:
+            return
+        e["ok"] = ok
+        if e["away"]:
+            self._errand_return()
+
+    def _errand_timeout(self, e):
+        if self.errand is e and e["away"] and not e["returning"]:
+            e["ok"] = bool(e["ok"])
+            self._errand_return()
+
+    def _errand_return(self):
+        """Spring back up from below the screen to exactly where he was, with a small overshoot."""
+        e = self.errand
+        if not e or e["returning"]:
+            return
+        e["returning"] = True
+        x0, y0, app, ok = e["x"], e["y"], e["app"], e["ok"]
+        sx, sy = self._win_xy()
+        top = min(y0, e["mon_top"])
+        self.root.lift()
+        self.eyes.set_expression("happy" if ok else "sad", 2.2)
+
+        def frame(t):
+            spring = ease_out_back(t)
+            x, y = sx + (x0 - sx) * smoothstep(t), sy + (y0 - sy) * spring
+            self._place(x, max(y, top), self._base_alpha() * smoothstep(t / 0.35))
+
+        def done():
+            self._sync_tk_geometry(x0, y0, *self.SIZE)
+            self.errand = None
+            self.eyes.blink_now(time.time(), 0.2)
+            self.speak(f"Submitted a Windows search for {app}." if ok else f"I couldn't search for {app}.",
+                       "happy" if ok else "sad")
+        self._animate(self.ERRAND_RETURN_S, frame, done)
+
+    def _derive_theme(self):
+        s = self.settings
+        self.theme = get_theme(s["theme"])
+        self.bg, self.eye_col = s["bg"], s["eye"]
+
+    def _eye_profile_mood(self) -> tuple[str, int]:
+        with self.mish._mood_lock:
+            return self.mish.active_profile, self.mish.annoyance
+
+    def _effective_eye_shape(self, profile_mood: tuple[str, int] | None = None) -> str:
+        profile, annoyance = profile_mood if profile_mood is not None else self._eye_profile_mood()
+        saved = self.settings["shape"]
+        return effective_eye_shape(saved, annoyance, is_eye_shape_pinned(saved), profile=profile)
+
+    def _retheme_panels(self):
+        """Re-skin any open HUD panel when the theme (Light/Dark) or the accent colour actually changed."""
+        key = (self.theme["name"], self.eye_col)
+        old = getattr(self, "_panel_key", None)
+        self._panel_key = key
+        if old is None or old == key:
+            return
+        win = getattr(self, "mish_win", None)
+        if win is not None and win.winfo_exists():
+            win.after_idle(win.rebuild)
+
+    def open_mish_panel(self, section=None):
+        win = getattr(self, "mish_win", None)
+        if win is None or not win.winfo_exists():
+            win = self.mish_win = MishPanel(self, section or "Home")
+        else:
+            win.show_section(section)
+        win.deiconify()
+        win.lift()
+        win.focus_set()
+
+    def open_tasks(self):
+        self.open_mish_panel("Tasks")
+
+    def open_connections(self):
+        self.open_mish_panel("Connections")
+
+    def open_customize(self):
+        self.open_mish_panel("Settings")
+
+    def open_dev_console(self):
+        win = getattr(self, "dev_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.lift()
+                return
+        except tk.TclError:
+            pass
+        self.dev_win = DevConsole(self)
+
+    def close_dev_console(self):
+        win = getattr(self, "dev_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        except tk.TclError:
+            pass
+        self.dev_win = None
+
+    def dev_out(self, text: str):
+        win = getattr(self, "dev_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.log(text)
+        except tk.TclError:
+            pass
+
+    def speak(self, text: str, hint: str | None = None):
+        """Bubble + the face that matches his words + a talking pulse."""
+        dur = speech_duration_ms(text)
+        self.eyes.set_expression(pick_expression(text, hint), dur / 1000.0 * 0.9)
+        self.eyes.start_talking(len(text))
+        self.show_speech_bubble(text, dur)
+        voice.speak(text)
+
+    def enable_file_drop(self):
+        """Drop a text/code file on his face. Needs the small `windnd` package (pip install windnd)."""
+        try:
+            import windnd
+        except ImportError:
+            log("windnd not installed: file drop disabled (use !read <file> instead)")
+            return
+
+        def on_drop(files):
+            paths = [f.decode("utf-8", "replace") if isinstance(f, bytes) else str(f) for f in files]
+            self.eyes.set_expression("curious", 1.2)
+            self.mish.handle_files(paths, use_llm=False)
+        try:
+            windnd.hook_dropfiles(self.root, func=on_drop, force_unicode=True)
+        except Exception as e:
+            log("file drop hook failed:", repr(e))
+
+    def snap_to_center_punish(self, window_name: str):
+        """Focus mode: jump to the middle of the screen and demand that the distraction be closed."""
+        self._interrupt_dock_motion()
+        l, t, r, b = self._monitor_rect()
+        w, h = self.SIZE
+        cx, cy = (l + r - w) // 2, (t + b - h) // 2
+        self.is_held = False
+        self._press = None
+        self._place(cx, cy)
+        self._sync_tk_geometry(cx, cy, w, h)
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        threading.Thread(target=self.mish.focus_punish_say, args=(window_name,), daemon=True).start()
+
+    def trigger_dizzy_state(self):
+        self.is_dizzy = True
+        self.mish.react_async("dizzy")
+
+        def recover():
+            self.is_dizzy = False
+            self.ui.put(("expr", "sad", 2.5))                   # the "never again" look
+        self.root.after(3000, recover)
+
+    def trigger_strike_mode(self):
+        self.is_scared = False
+        self.mish.strike_mode = True
+        self.strike_until = time.time() + 60.0
+        self.mish.react_async("strike_start")
+
+    def animate_loop(self):
+        started = time.perf_counter()
+        try:
+            self.update_physics()
+            self.render_16bit_eyes()
+        except Exception as e:
+            log("animate_loop error:", repr(e))
+        spent_ms = (time.perf_counter() - started) * 1000
+        self.root.after(max(1, int(self.FRAME_MS - spent_ms)), self.animate_loop)
+
+    def poke(self):
+        if self.mish.strike_mode:
+            return
+        now = time.time()
+        self.poke_times = [t for t in self.poke_times if now - t < 6.0] + [now]
+        n = len(self.poke_times)
+        self.eyes.set_expression("angry" if n >= 5 else "squint" if n >= 3 else "surprised", 2.0)
+        self.mish.react_async("poke", extra=f"poked {n} time{'s' if n > 1 else ''} in the last few seconds")
+
+    def poll(self):
+        try:
+            while True:
+                item = self.ui.get_nowait()
+                kind = item[0]
+                if kind == "quit":
+                    self.root.destroy()
+                    return
+                try:
+                    if kind == "say":
+                        self.speak(item[1], item[2] if len(item) > 2 else None)
+                    elif kind == "chat_done":
+                        item[1]()
+                    elif kind == "errand_start":
+                        self.start_errand(item[1])
+                    elif kind == "errand_done":
+                        self.errand_finished(bool(item[1]))
+                    elif kind == "expr":
+                        self.eyes.set_expression(item[1], item[2] if len(item) > 2 else 2.0)
+                    elif kind == "timer":
+                        self.show_timer_bubble(item[1], item[2], item[3] if len(item) > 3 else "work")
+                    elif kind == "timer_clear":
+                        self.clear_timer_bubble()
+                    elif kind == "focus_punish":
+                        self.snap_to_center_punish(item[1])
+                    elif kind == "show":
+                        self.root.deiconify()
+                    elif kind == "hide":
+                        self.root.withdraw()
+                    elif kind == "summon":
+                        self.summon()
+                    elif kind == "connections":
+                        self.open_connections()
+                    elif kind == "connections_result":
+                        panel, status, note = item[1:]
+                        if panel.winfo_exists():
+                            panel._receive_result(status, note)
+                    elif kind == "dev_panel":
+                        self.open_dev_console() if item[1] else self.close_dev_console()
+                    elif kind == "dev_out":
+                        self.dev_out(item[1])
+                except Exception as e:
+                    log("ui event failed:", kind, repr(e))
+        except queue.Empty:
+            pass
+        self.root.after(150, self.poll)
 
     # ------------------------------------------------------------------ cached sprites
     def _eye_sprite(self, spec, rgb, scale=1.0):
@@ -3164,14 +2843,12 @@ class LayeredMishWindow(RobotFaceWindow):
         return abs((wx + self.FACE_CENTER[0]) - (l + r) / 2.0) <= 180
 
     def _hover(self, pointer) -> bool:
-        if not pointer:
+        if pointer is None:
             return False
-        x, y = self._win_xy()
-        px, py = pointer[0] - x, pointer[1] - y
-        if self._mode == "float":
-            x0, y0, x1, y1 = self.HIT_RECT
-            return x0 <= px <= x1 and y0 <= py <= y1
-        return -2 <= px <= self._g["w"] + 2 and -2 <= py <= self._g["h"] + 2
+        x, y = pointer
+        x0, y0, x1, y1 = self.visible_bounds()
+        pad = 2 if self.docked() else 0
+        return x0 - pad <= x < x1 + pad and y0 - pad <= y < y1 + pad
 
     def _visual_state(self, now, pointer, profile_mood: tuple[str, int] | None = None):
         if profile_mood is None:
@@ -3244,11 +2921,13 @@ class LayeredMishWindow(RobotFaceWindow):
             self._last_sys_check = now
             if get_theme("auto")["name"] != self.theme["name"]:
                 self.apply_theme()
-        try:
-            pointer = self.root.winfo_pointerxy()
-        except tk.TclError:
-            pointer = None
-        wx, wy = self._win_xy()
+        pointer = cursor_pos()
+        if self.docked():
+            left, top, right, bottom = self.visible_bounds()
+            face = ((left + right) // 2, (top + bottom) // 2)
+        else:
+            wx, wy = self._win_xy()
+            face = (wx + self.FACE_CENTER[0], wy + self.FACE_CENTER[1])
         inertia = (0.0, 0.0) if self.is_sleeping else (
             clamp(-self.vel_x * 0.12, -4, 4), clamp(-self.vel_y * 0.12, -3, 3))
         profile_mood = self._eye_profile_mood()
@@ -3259,7 +2938,7 @@ class LayeredMishWindow(RobotFaceWindow):
             "listening": self.is_listening, "focus": self.mish.in_focus(), "idle_t": self.idle_t,
             "profile": profile, "annoyance": annoyance, "mood_tier": annoyance_tier(annoyance),
             "shape_pinned": is_eye_shape_pinned(self.settings["shape"]),
-            "pointer": pointer, "face": (wx + self.FACE_CENTER[0], wy + self.FACE_CENTER[1]), "inertia": inertia,
+            "pointer": pointer, "face": face, "inertia": inertia,
         })
         st = self._visual_state(now, pointer, profile_mood)
         self._st = st
@@ -3271,21 +2950,15 @@ class LayeredMishWindow(RobotFaceWindow):
         self.draw_cells(st)
 
     def draw_cells(self, st):
-        """Present the visual state when its signature changes or the frame is dirty."""
-        self._st = st
+        """Present changed artwork when a morph/tuck animation does not own the surface."""
+        if self._anim_on:
+            return
         key = (self._mode, st["mini"]) if self.docked() else (self._mode, tuple(st.values()))
         if key == self._last_cells and not self._dirty:
             return
-        if self._anim_on:
-            return
         self._dirty = True
         self._compose()
-        if self._mode == "handle":
-            l, t, r, _b = self._monitor_rect()
-            presented = self._apply((l + r) // 2 - round(self._g["w"]) // 2, t)
-        else:
-            presented = self._apply()
-        if presented:
+        if self._apply():
             self._last_cells, self._dirty = key, False
 
     # ------------------------------------------------------------------ layers (each returns a w x h RGBA)
@@ -3456,77 +3129,79 @@ class LayeredMishWindow(RobotFaceWindow):
         return sprites
 
     def _compose(self, *, shell_scale=_SS):
-        g, wt = self._g, self._wt
-        w, h = max(1, int(round(g["w"]))), max(1, int(round(g["h"])))
-        # Switch artwork at the weight crossover while the bounds keep interpolating.
-        view = max(wt, key=wt.__getitem__)
-        if view == "body":
-            out = self._draw_body(w, h)
-        else:
+        if self.docked():
+            px, py, right, bottom = self._pill_rect()
+            w, h = right - px, bottom - py
             shell, mask = self._shell(w, h, shell_scale)
-            dock = self._draw_island(w, h) if view == "island" else self._draw_handle(w, h)
-            dock.putalpha(ImageChops.multiply(dock.getchannel("A"), mask))
-            out = self._frame_buffer("output", w, h)
-            out.alpha_composite(shell)
-            out.alpha_composite(dock)
-        self._sf.attach(self.root)
+            pill = self._draw_island(w, h) if self._dock_view == "island" else self._draw_handle(w, h)
+            pill.putalpha(ImageChops.multiply(pill.getchannel("A"), mask))
+            out = self._frame_buffer("dock", *self.DOCK_CANVAS)
+            out.alpha_composite(shell, (px, py))
+            out.alpha_composite(pill, (px, py))
+        else:
+            out = self._draw_body(*self.SIZE)
         self._sf.upload(out)
         self._frame_ready = True
 
     # ------------------------------------------------------------------ placement: window + surface always move together
+    def _sync_tk_geometry(self, x: int, y: int, w: int, h: int):
+        # The explicit "+" requests an absolute coordinate, including "+-N" left of or above primary.
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.update_idletasks()
+
     def _place(self, x: float, y: float, alpha: float | None = None):
-        x, y = int(x), int(y)
-        self.root.geometry(f"+{x}+{y}")
         if alpha is not None:
-            self._alpha = clamp(alpha, 0.0, 1.0)
-        self._apply(x, y)
+            self._alpha = float(clamp(alpha, 0.0, 1.0))
+        if self._apply(round(x), round(y)) and not self.errand:
+            if self.active_bubble and self.active_bubble.winfo_exists():
+                self.active_bubble.update_position()
+
+    def set_alpha(self, val: float):
+        self._alpha = float(clamp(val, 0.0, 1.0))
+        if self._frame_ready and not self._anim_on:
+            self._apply()
 
     def _base_alpha(self) -> float:
         return 0.35 if self.is_sleeping else self.settings["opacity"]
 
-    def _sleep_wake(self, now: float):
+    def _sleep_wake(self):
         idle_t = self.idle_t = idle_seconds()
         if idle_t >= AUTO_SLEEP_TIMEOUT and not self.is_sleeping and not self.mish.strike_mode:
             self.is_sleeping = True
-            self._wma_proxy("-alpha", 0.35)
+            if not self.errand:
+                self.set_alpha(self._base_alpha())
         elif idle_t < AUTO_SLEEP_TIMEOUT and self.is_sleeping:
             self.is_sleeping = False
-            self._wma_proxy("-alpha", self.settings["opacity"])
+            if not self.errand:
+                self.set_alpha(self._base_alpha())
             self.mish.react_async("wake")
 
     def on_drag(self, event):
         p = self._press
         if self.errand or not p or self._anim_on:
             return
+        x, y = cursor_pos() or (event.x_root, event.y_root)
+        dx, dy = x - p["x"], y - p["y"]
         if not self.moved:
-            if math.hypot(event.x_root - p["x"], event.y_root - p["y"]) < 5:
+            if math.hypot(dx, dy) < 5:
                 return
             self.moved = True
-            if self._mode == "float":
+            if not self.docked():
                 self._summoned_chat = None
                 self.is_held = True
-        if self._mode == "float":
-            nx, ny = p["wx"] + event.x_root - p["x"], p["wy"] + event.y_root - p["y"]
-            self._place(nx, ny)
-            self._near_top = ny <= self._monitor_rect()[1] + self.DOCK_ZONE_Y and self._in_dock_band(nx)
-            if self.active_bubble and self.active_bubble.winfo_exists():
-                self.active_bubble.update_position()
-        elif event.y_root - p["y"] >= self.PULL_DY and not self._pulled:
-            self._pulled = True                                       # pulled down: pop back out
+        if not self.docked():
+            self._place(p["wx"] + dx, p["wy"] + dy)
+        elif dy >= self.PULL_DY and not self._pulled:
+            self._pulled = True
             self.pop_out()
 
     # ------------------------------------------------------------------ geometry / island / timers
     def _target(self, mode: str) -> dict:
-        l, t, r, _b = self._monitor_rect()
-        cx = (l + r) // 2
         if mode == "handle":
             w, h = self.HANDLE_WIDE if self._notch_wide else self.HANDLE
-            return dict(x=cx - w // 2, y=t, w=float(w), h=float(h), r=h / 2, flat=1.0)
-        if mode == "island":
-            iw, ih = (self._isl["w"], self._isl["h"]) if self._isl else (self.ISLAND_W, self.ISLAND_MIN_H)
-            return dict(x=cx - iw // 2, y=t + self.ISLAND_Y, w=float(iw), h=float(ih), r=min(36.0, ih / 2), flat=0.0)
-        fx, fy = self._float_target
-        return dict(x=fx, y=fy, w=float(self.SIZE[0]), h=float(self.SIZE[1]), r=float(self.RADIUS), flat=0.0)
+            return dict(w=w, h=h, r=h / 2, flat=1.0, y=0)
+        w, h = (self._isl["w"], self._isl["h"]) if self._isl else (self.ISLAND_W, self.ISLAND_MIN_H)
+        return dict(w=w, h=h, r=min(36.0, h / 2), flat=0.0, y=self.ISLAND_Y)
 
     def _layout_island(self, text: str) -> dict:
         tx = 58                                                       # mini eyes + divider + gap
@@ -3541,31 +3216,35 @@ class LayeredMishWindow(RobotFaceWindow):
         """Nothing to clear: the status line falls back to 'idle' by itself."""
 
     # ------------------------------------------------------------------ geometry helpers
-    def _win_xy(self):
-        try:
-            return self._sf.rect() if self._sf.hwnd else (self.root.winfo_x(), self.root.winfo_y())
-        except Exception:
-            return self.root.winfo_x(), self.root.winfo_y()
+    def _win_xy(self) -> tuple[int, int]:
+        return self._sf.rect()
 
-    def _monitor_rect(self):
-        """(left, top, right, bottom) of the monitor Mish is on (or is docked to)."""
-        if self._dock_mon:
-            return self._dock_mon
-        try:
-            if self._sf.hwnd:
-                hm = _U32.MonitorFromWindow(self._sf.hwnd, 2)          # MONITOR_DEFAULTTONEAREST
-                mi = _MONINFO()
-                mi.cbSize = ctypes.sizeof(_MONINFO)
-                if _U32.GetMonitorInfoW(hm, ctypes.byref(mi)):
-                    r = mi.rcMonitor
-                    return r.left, r.top, r.right, r.bottom
-        except Exception:
-            pass
-        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+    def _dock_xy(self) -> tuple[int, int]:
+        l, t, r, _ = self._dock_mon
+        return (l + r) // 2 - self.DOCK_CANVAS[0] // 2, t
+
+    def _pill_rect(self) -> tuple[int, int, int, int]:
+        w, h = round(self._g["w"]), round(self._g["h"])
+        x = round((self.DOCK_CANVAS[0] - w) / 2)
+        y = max(0, round(self._g["y"]))
+        return x, y, x + w, y + h
+
+    def visible_bounds(self) -> tuple[int, int, int, int]:
+        if self.docked():
+            x, y = self._dock_xy()
+            x0, y0, x1, y1 = self._pill_rect()
+        else:
+            x, y = self._win_xy()
+            x0, y0, x1, y1 = self.BODY_RECT
+        return x + x0, y + y0, x + x1, y + y1
+
+    def _monitor_rect(self) -> tuple[int, int, int, int]:
+        """Return the physical screen rect for Mish's current or docked monitor."""
+        return (self._dock_mon or monitor_rect_for_hwnd(self._sf.hwnd)
+                or monitor_rect_for_point(*(cursor_pos() or (0, 0))) or _primary_rect())
 
     def docked(self) -> bool:
         return self._mode in ("handle", "island")
-
 
     # ------------------------------------------------------------------ rendering (Pillow, 4x supersampled)
     def _invalidate(self):
@@ -3575,119 +3254,100 @@ class LayeredMishWindow(RobotFaceWindow):
     def _apply(self, x=None, y=None):
         if not self._frame_ready:
             self._compose()
+        if self.docked():
+            x, y = self._dock_xy()
         return self._sf.present(x, y, self._alpha)
 
-    # ------------------------------------------------------------------ overrides of the old canvas drawing
-    def draw_squircle_background(self):
-        self._invalidate()
-
     def apply_theme(self):
-        super().apply_theme()
-        dm = getattr(self, "dock_menu", None)
-        if dm is not None:
-            dm.configure(bg=self.panel, fg=self.eye_col, activebackground=self.eye_col, activeforeground=self.bg)
+        """Apply settings to the layered renderer, eyes and open panels."""
+        self._derive_theme()
+        s = self.settings
+        self.eyes.configure(color=self.eye_col, mood=s["mood"], shape=self._effective_eye_shape())
+        if not self.errand:
+            self.set_alpha(self._base_alpha())
         self._invalidate()
-
-
-    def _weights(self, mode: str) -> dict:
-        return {
-            "body": 1.0 if mode == "float" else 0.0,
-            "island": 1.0 if mode == "island" else 0.0,
-            "handle": 1.0 if mode == "handle" else 0.0,}
+        self._retheme_panels()
 
     # ------------------------------------------------------------------ cancellable morph animation
-    def _morph(self, mode: str, seconds: float, done=None, spring: bool = False, *,
-               on_rollback=None, settle_on_failure: bool = False):
-        """Animate the layered surface and commit Tk geometry at the end."""
-        self.root.update_idletasks()                     # flush queued Tk geometry before moving the surface
-        src_mode, src_g, src_wt = self._mode, dict(self._g), dict(self._wt)
-        sx, sy = self._win_xy()
-        dst, dst_wt = self._target(mode), self._weights(mode)
+    def _morph(self, mode: str, seconds: float, done=None, spring: bool = False):
+        """Animate the pill inside the fixed dock canvas."""
+        source = self._g
+        target = self._target(mode)
         self._anim_tok += 1
-        tok = self._anim_tok
         self._mode = mode
         self._anim_on = True
-        t0 = time.perf_counter()
 
-        def step():
-            if tok != self._anim_tok:
-                return
-            frame_start = time.perf_counter()
-            t = min(1.0, (frame_start - t0) / seconds) if seconds > 0 else 1.0
+        def frame(t):
             e = ease_out_back(t, 0.7) if spring else smoothstep(t)
-            f = smoothstep(t)
-            self._g = {k: src_g[k] + (dst[k] - src_g[k]) * e for k in ("w", "h", "r", "flat")}
-            self._g["w"], self._g["h"] = max(1.0, self._g["w"]), max(1.0, self._g["h"])
-            self._wt = {k: src_wt[k] + (dst_wt[k] - src_wt[k]) * f for k in dst_wt}
-            x = int(round(sx + (dst["x"] - sx) * e))
-            y = int(round(sy + (dst["y"] - sy) * e))
-            failure = None
-            try:
-                if t < 1.0:
-                    self._compose(shell_scale=self.MORPH_SS)
-                    self._apply(x, y)
-                    spent_ms = (time.perf_counter() - frame_start) * 1000
-                    self.root.after(max(1, int(self.MORPH_FRAME_MS - spent_ms)), step)
-                    return
+            self._g = {key: start + (target[key] - start) * e for key, start in source.items()}
+            width = self._g["w"]
+            if mode == "island" and (width >= self.ISLAND_W * 0.72 or t >= 0.25):
+                self._dock_view = "island"
+            elif mode == "handle" and width <= self.HANDLE_WIDE[0] * 1.15:
+                self._dock_view = "handle"
+            self._compose(shell_scale=self.MORPH_SS if t < 1.0 else _SS)
+            self._apply()
 
-                w, h = int(round(self._g["w"])), int(round(self._g["h"]))
-                expected = (x, y, x + w, y + h)
-                self.root.geometry(f"{w}x{h}")
-                self.root.update_idletasks()
-                if tok != self._anim_tok:
-                    return
-                self._compose()
-                for _ in range(2):
-                    if self._apply(x, y) and self._sf.bounds() == expected:
-                        break
-                else:
-                    failure = (expected, self._sf.bounds())
-            except (tk.TclError, OSError) as error:
-                failure = (repr(error),)
-            if tok != self._anim_tok:
-                return
+        def finish():
             self._anim_on = False
             self._invalidate()
-            if failure is not None:
-                if settle_on_failure:
-                    log("island dismissal retry failed:", *failure)
-                    self._g = {key: dst[key] for key in src_g}
-                    self._wt = dst_wt
-                else:
-                    log("morph presentation failed:", mode, *failure)
-                    self._mode, self._g, self._wt = src_mode, src_g, src_wt
-                    try:
-                        self.root.geometry(f"{round(src_g['w'])}x{round(src_g['h'])}")
-                        self.root.update_idletasks()
-                        if tok == self._anim_tok:
-                            self._compose()
-                            self._apply(sx, sy)
-                    except (tk.TclError, OSError) as error:
-                        log("morph rollback redraw failed:", mode, repr(error))
-                    if on_rollback and tok == self._anim_tok:
-                        on_rollback()
-                    return
             if done:
                 done()
 
-        step()
+        self._animate(seconds, frame, finish, token=self._anim_tok, frame_ms=self.MORPH_FRAME_MS)
 
     # ------------------------------------------------------------------ top handle
     def tuck_to_top(self):
-        if self._mode != "float" or self.errand:
+        if self.docked() or self.errand or self._tucking:
             return
+        sx, sy = self._win_xy()
         self._dock_mon = self._monitor_rect()
+        l, top, r, _ = self._dock_mon
+        x = (l + r) // 2 - self.SIZE[0] // 2
         self.is_held = self.is_scared = False
+        self._press = None
         self.edge_hold_start = 0.0
         if self.active_bubble and self.active_bubble.winfo_exists():
             self.active_bubble._close()
         self.eyes.set_expression("smug", 1.0)
-        self._morph("handle", 0.34)
+        self._tucking = self._anim_on = True
+        self._anim_tok += 1
+
+        def frame(t):
+            e = smoothstep(t)
+            self._place(sx + (x - sx) * e, sy + (top - sy) * e)
+
+        self._animate(0.34, frame, self._finish_tuck, token=self._anim_tok, frame_ms=self.MORPH_FRAME_MS)
+
+    def _finish_tuck(self):
+        self._anim_tok += 1
+        self._tucking = self._anim_on = False
+        self._mode = self._dock_view = "handle"
+        self._notch_wide = False
+        self._g = self._target("handle")
+        if self.active_bubble and self.active_bubble.winfo_exists():
+            self.active_bubble.destroy()
+        self._compose()
+        self._apply()
+        self._sync_tk_geometry(*self._dock_xy(), *self.DOCK_CANVAS)
+        self._invalidate()
+
+    def _interrupt_dock_motion(self):
+        """Hand the floating surface to a scripted move such as an errand."""
+        if self.docked():
+            self.pop_out(immediate=True)
+        elif self._anim_on:
+            self._anim_tok += 1
+            self._tucking = self._anim_on = False
+            self._dock_mon = self._isl = None
+            self._invalidate()
 
     def summon(self):
         """Open hotkey chat after any docked pop-out has settled."""
         self.root.deiconify()
         self.root.lift()
+        if self._tucking:
+            self._finish_tuck()
         session = self._summoned_chat
         start_docked = self.docked() and session is None
         if start_docked:
@@ -3741,9 +3401,9 @@ class LayeredMishWindow(RobotFaceWindow):
     def pop_out(self, immediate: bool = False, *, preserve_chat: bool = False):
         if not immediate and not preserve_chat:            # click or pull out of the dock
             self._summoned_chat = None
-        if self._mode == "float":
+        if not self.docked():
             return
-        l, t, r, _b = self._monitor_rect()
+        l, t, r, _ = self._monitor_rect()
         island = self._isl if self._mode == "island" and self._isl_after is not None else None
         expires = self._isl_end
         is_timer = self._bubble_is_timer
@@ -3769,19 +3429,27 @@ class LayeredMishWindow(RobotFaceWindow):
                     self.show_speech_bubble(island["text"], remaining, timer=is_timer)
 
             self.root.after(60, carry_message)
+        x, target_y = self._float_target
+        y = target_y if immediate else t
+        self._anim_tok += 1
+        self._mode = "float"
+        self._anim_on = not immediate
+        self._compose()
+        self._apply(x, y)
+        self._sync_tk_geometry(x, y, *self.SIZE)
         if immediate:
-            self._anim_tok += 1
-            self._anim_on = False
-            self._mode = "float"
-            tgt = self._target("float")
-            self._g = dict(w=tgt["w"], h=tgt["h"], r=tgt["r"], flat=0.0)
-            self._wt = self._weights("float")
-            self.root.geometry(f"{self.SIZE[0]}x{self.SIZE[1]}+{tgt['x']}+{tgt['y']}")
-            self._compose()
-            self._apply(tgt["x"], tgt["y"])
             done()
-        else:
-            self._morph("float", 0.42, done=done, spring=True)
+            return
+
+        def frame(progress):
+            self._place(x, y + (target_y - y) * ease_out_back(progress))
+
+        def finish():
+            self._sync_tk_geometry(x, target_y, *self.SIZE)
+            self._anim_on = False
+            done()
+
+        self._animate(0.42, frame, finish, token=self._anim_tok, frame_ms=self.MORPH_FRAME_MS)
 
     # ------------------------------------------------------------------ Dynamic Island
 
@@ -3794,14 +3462,18 @@ class LayeredMishWindow(RobotFaceWindow):
             self._isl_after = None
 
     def show_speech_bubble(self, text: str, duration: int | None = None, timer: bool = False):
-        docked = self.docked()
-        if docked and timer and time.time() < self._timer_mute_until:
+        if timer and (self.docked() or self._tucking) and time.time() < self._timer_mute_until:
             return
         self._speech_revision += 1
-        if not docked:
-            return super().show_speech_bubble(text, duration, timer)
+        if self._tucking:
+            self._finish_tuck()
         self._bubble_is_timer = timer
         dur = duration or speech_duration_ms(text)
+        if not self.docked():
+            if self.active_bubble and self.active_bubble.winfo_exists():
+                self.active_bubble.destroy()
+            self.active_bubble = DynamicSpeechBubble(self, text, dur, accent=self.eye_col, theme=self.theme)
+            return
         new = self._layout_island(text)
         same_box = self._mode == "island" and not self._anim_on and self._isl \
             and (self._isl["w"], self._isl["h"]) == (new["w"], new["h"])
@@ -3813,30 +3485,17 @@ class LayeredMishWindow(RobotFaceWindow):
         else:
             self._morph("island", 0.42, spring=True)
 
-
-
     def collapse_island(self, dismissed: bool = False):
         if self._mode != "island":
             return
         self._cancel_island_timer()
         if dismissed and self._bubble_is_timer:
-            self._timer_mute_until = time.time() + 300               # a clicked-away countdown stays away for 5 min
-        revision = self._speech_revision
+            self._timer_mute_until = time.time() + 300
 
         def done():
             self._isl = None
 
-        def retry():
-            if self._speech_revision != revision or self._mode != "island":
-                return
-            self._isl_after = None
-            self._morph("handle", 0.36, done=done, settle_on_failure=True)
-
-        def on_rollback():
-            if self._speech_revision == revision:
-                self._isl_after = self.root.after(150, retry)
-
-        self._morph("handle", 0.36, done=done, on_rollback=on_rollback)
+        self._morph("handle", 0.36, done=done)
 
     # ------------------------------------------------------------------ physics: never panic near / at the top edge
     def update_physics(self):
@@ -3853,7 +3512,7 @@ class LayeredMishWindow(RobotFaceWindow):
             self.vel_x = self.vel_y = self.shake_energy = 0.0
             self.last_pos_x, self.last_pos_y, self.last_move_t = cur_x, cur_y, now
             self.is_scared, self.edge_hold_start = False, 0.0
-            self._sleep_wake(now)
+            self._sleep_wake()
             return
         vx, vy = (cur_x - self.last_pos_x) / dt, (cur_y - self.last_pos_y) / dt
         self.vel_x += (vx - self.vel_x) * 0.25
@@ -3865,7 +3524,7 @@ class LayeredMishWindow(RobotFaceWindow):
         else:
             self.shake_energy = max(0.0, self.shake_energy - 0.1)
         self.last_pos_x, self.last_pos_y, self.last_move_t = cur_x, cur_y, now
-        self._sleep_wake(now)
+        self._sleep_wake()
 
         off_edge = cur_x < l - 20 or cur_x > r - 180 or cur_y < t - 20 or cur_y > b - 90
         if top_zone:
@@ -3880,17 +3539,6 @@ class LayeredMishWindow(RobotFaceWindow):
         else:
             self.is_scared = False
             self.edge_hold_start = 0.0
-
-    # ------------------------------------------------------------------ errands / focus punish need the floating body
-    def start_errand(self, app: str):
-        if self.docked():
-            self.pop_out(immediate=True)
-        super().start_errand(app)
-
-    def snap_to_center_punish(self, window_name: str):
-        if self.docked():
-            self.pop_out(immediate=True)
-        super().snap_to_center_punish(window_name)
 
     # ------------------------------------------------------------------ mouse
     def _in_gear(self, x, y) -> bool:
@@ -3911,10 +3559,14 @@ class LayeredMishWindow(RobotFaceWindow):
 
     def _ev_motion(self, e):
         if e.widget is self.root:
-            try:
-                self.root.configure(cursor="hand2" if (self._in_gear(e.x, e.y) or self.docked()) else "")
-            except tk.TclError:
-                pass
+            x, y = cursor_pos() or (e.x_root, e.y_root)
+            wx, wy = self._win_xy()
+            hand = self._hover((x, y)) if self.docked() else self._in_gear(x - wx, y - wy)
+            self.root.configure(cursor="hand2" if hand else "")
+
+    def _ev_map(self, e):
+        if e.widget is self.root:
+            self._invalidate()
     # ------------------------------------------------------------------ Ghost command bar (Alt+M / Ask Mish)
     def open_chat_dialog(self):
         existing = getattr(self, "_chat_dlg", None)
@@ -3933,13 +3585,11 @@ class LayeredMishWindow(RobotFaceWindow):
         BG, MUTED, accent = c["bg"], c["muted"], c["accent"]
         W, H = 316, 42
         l, t, r, b = self._monitor_rect()
-        wx, wy = self._win_xy()
-        floating = self._mode == "float"
-        cx = wx + self.root.winfo_width() // 2
-        py = wy + (98 if floating else self.root.winfo_height() + 6)       # just under the body / notch
-        if py + H > b - 8:
-            py = max(t + 8, wy + (10 if floating else 0) - H - 6)
+        left, top, right, bottom = self.visible_bounds()
+        cx = (left + right) // 2
+        y = bottom + 6 if bottom + 6 + H <= b - 8 else top - H - 6
         px = int(clamp(cx - W // 2, l + 8, max(l + 8, r - W - 8)))
+        py = int(clamp(y, t + 8, max(t + 8, b - H - 8)))
 
         dlg = self._chat_dlg = tk.Toplevel(self.root)
         dlg.withdraw()
@@ -4044,32 +3694,40 @@ class LayeredMishWindow(RobotFaceWindow):
     def _ev_right(self, e):
         if e.widget is not self.root or self.errand:
             return
-        self.open_context_menu(e.x_root, e.y_root)
+        point = cursor_pos() or (e.x_root, e.y_root)
+        if self._hover(point):
+            self.open_context_menu(*point)
 
     def on_press(self, event):
-        if self.errand or self._anim_on:
+        x, y = cursor_pos() or (event.x_root, event.y_root)
+        if self.errand or self._anim_on or not self._hover((x, y)):
             self._press = None
             return
         wx, wy = self._win_xy()
-        self._press = dict(x=event.x_root, y=event.y_root, wx=wx, wy=wy, gear=self._in_gear(event.x, event.y))
-        self.press_root = (event.x_root, event.y_root)
+        self._press = dict(x=x, y=y, wx=wx, wy=wy, gear=self._in_gear(x - wx, y - wy))
         self.moved = False
         self._pulled = False
 
 
 
     def on_release(self, event):
-        p, self._press = self._press, None
+        p = self._press
         if self.errand or not p or self._anim_on:
+            self._press = None
             return
-        if self._mode == "float":
-            self._near_top = False
+        if self.is_held:
+            self.on_drag(event)
+        self._press = None
+        if not self.docked():
             if self.is_held:
                 self.is_held = False
-                if self._win_xy()[1] <= self._monitor_rect()[1] + self.DOCK_Y and self._in_dock_band(self._win_xy()[0]):
-                    self.tuck_to_top()                               # dragged to the top edge: dock
+                x, y = self._win_xy()
+                if y <= self._monitor_rect()[1] + self.DOCK_Y and self._in_dock_band(x):
+                    self.tuck_to_top()
                 else:
+                    self._sync_tk_geometry(x, y, *self.SIZE)
                     self.eyes.set_expression("happy", 1.4)
+                    self._invalidate()
             elif not self.moved:
                 if p["gear"]:
                     self.show_menu()
@@ -4077,9 +3735,9 @@ class LayeredMishWindow(RobotFaceWindow):
                     self.poke()
         elif not self.moved and not self._pulled:
             if self._mode == "handle":
-                self.pop_out()                                        # click the handle: pop out
+                self.pop_out()
             else:
-                self.collapse_island(dismissed=True)                  # click the island: collapse
+                self.collapse_island(dismissed=True)
 
 
 def create_icon_image():
@@ -4186,10 +3844,7 @@ def main():
     for stream in ("stdout", "stderr"):                       # the windowed exe has none; llama.cpp wants one
         if getattr(sys, stream) is None:
             setattr(sys, stream, open(os.devnull, "w"))
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
+    enable_dpi_awareness()
 
     timer_resolution = False
     try:

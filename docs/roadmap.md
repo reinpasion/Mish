@@ -1,6 +1,6 @@
 # Mish Roadmap to 1.0.0
 
-Current baseline: `v0.6.1`  
+Current baseline: `v0.7.0`  
 Target platform: 64-bit Windows 11, CPU-only laptop (Intel i5-1135G7 / 8 GB RAM)  
 Distribution target: Standalone Windows `.exe` (GGUF model downloaded separately)
 
@@ -28,7 +28,7 @@ Do not add or expand these until `1.0.0` ships:
 
 ## Milestones
 
-### Phase 0 — `v0.6.1`: Baseline & Checkpoint
+### Phase 0 — `v0.6.1`: Baseline & Checkpoint *(Done)*
 *Goal: Commit a clean checkpoint and stop drifting on an uncommitted working tree.*
 
 - Smoke-test and commit the current working tree changes (`MishPanel`, token-budget fix, nudges pause, `GoogleSync` lock hardening, `_LayeredSurface` cleanup, `.gitignore`, docs).
@@ -36,7 +36,7 @@ Do not add or expand these until `1.0.0` ships:
 - Add `requirements.txt` / `pyproject.toml` pinning exact runtime dependencies (and explicitly decide on `windnd` vs file-picker).
 - **Exit gate:** Clean `git status`, reproducible fresh venv install, app launches and exits cleanly.
 
-### Phase 1 — `v0.7.0`: Kill Ghosting, Motion Trails & Multi-Monitor Offset
+### Phase 1 — `v0.7.0`: Kill Ghosting, Motion Trails & Multi-Monitor Offset *(Done)*
 *Goal: Fix the rendering foundation permanently instead of adding rollback bandages.*
 
 - **Per-Monitor DPI v2:** Replace `SetProcessDpiAwareness(1)` with Per-Monitor DPI v2 and route all mascot/notch/bubble positioning through Win32 (`GetWindowRect`, `GetCursorPos`, `MonitorFromPoint`/`MonitorFromWindow`), eliminating negative-coordinate Tk `geometry(f"+{x}+{y}")` bugs and primary-screen assumptions (`snap_to_center_punish`, `start_errand`, `DynamicSpeechBubble._place_near`).

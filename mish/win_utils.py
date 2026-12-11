@@ -868,11 +868,13 @@ def _win_setup():
     _U32.GetDC.argtypes, _U32.GetDC.restype = [_VP], _VP
     _U32.ReleaseDC.argtypes, _U32.ReleaseDC.restype = [_VP, _VP], ctypes.c_int
     _U32.GetAncestor.argtypes, _U32.GetAncestor.restype = [_VP, ctypes.c_uint], _VP
+    _U32.GetCursorPos.argtypes, _U32.GetCursorPos.restype = [P(_wt.POINT)], _wt.BOOL
     _U32.GetWindowRect.argtypes, _U32.GetWindowRect.restype = [_VP, P(_wt.RECT)], ctypes.c_int
     _U32.UpdateLayeredWindow.argtypes = [_VP, _VP, P(_wt.POINT), P(_wt.SIZE), _VP, P(_wt.POINT),
                                          ctypes.c_uint32, P(_BLEND), ctypes.c_uint32]
     _U32.UpdateLayeredWindow.restype = ctypes.c_int
     _U32.MonitorFromWindow.argtypes, _U32.MonitorFromWindow.restype = [_VP, ctypes.c_uint32], _VP
+    _U32.MonitorFromPoint.argtypes, _U32.MonitorFromPoint.restype = [_wt.POINT, ctypes.c_uint32], _VP
     _U32.GetMonitorInfoW.argtypes, _U32.GetMonitorInfoW.restype = [_VP, P(_MONINFO)], ctypes.c_int
     get = getattr(_U32, "GetWindowLongPtrW", None) or _U32.GetWindowLongW
     put = getattr(_U32, "SetWindowLongPtrW", None) or _U32.SetWindowLongW
@@ -890,6 +892,46 @@ def _win_setup():
 _GWL, _SWL = _win_setup()
 
 
+def enable_dpi_awareness():
+    """Set the best available process DPI mode before Tk creates any windows."""
+    set_context = getattr(_U32, "SetProcessDpiAwarenessContext", None)
+    if set_context is not None:
+        set_context.argtypes, set_context.restype = [_VP], _wt.BOOL
+        if set_context(ctypes.c_void_p(-4)):
+            return
+    try:
+        set_awareness = ctypes.windll.shcore.SetProcessDpiAwareness
+    except (AttributeError, OSError):
+        return
+    set_awareness.argtypes, set_awareness.restype = [ctypes.c_int], ctypes.c_long
+    if set_awareness(2) != 0:
+        set_awareness(1)
+
+
+def cursor_pos() -> tuple[int, int] | None:
+    point = _wt.POINT()
+    if _U32.GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+def _monitor_rect(monitor) -> tuple[int, int, int, int] | None:
+    info = _MONINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if monitor and _U32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        rect = info.rcMonitor
+        return rect.left, rect.top, rect.right, rect.bottom
+    return None
+
+
+def monitor_rect_for_point(x: int, y: int) -> tuple[int, int, int, int] | None:
+    return _monitor_rect(_U32.MonitorFromPoint(_wt.POINT(x, y), 2))  # MONITOR_DEFAULTTONEAREST
+
+
+def monitor_rect_for_hwnd(hwnd) -> tuple[int, int, int, int] | None:
+    return _monitor_rect(_U32.MonitorFromWindow(hwnd, 2)) if hwnd else None
+
+
 class _LayeredSurface:
     """A top-level HWND shown through UpdateLayeredWindow: premultiplied BGRA, true per-pixel alpha."""
 
@@ -900,6 +942,7 @@ class _LayeredSurface:
         self.memdc = self.bmp = self.old = None
         self.bits = None
         self.size = (0, 0)
+        self._presented_alpha = None
 
     def attach(self, root) -> bool:
         if self.hwnd:
@@ -947,6 +990,8 @@ class _LayeredSurface:
                 _G32.DeleteObject(self.bmp)
             _G32.DeleteDC(self.memdc)
         self.memdc = self.bmp = self.old = self.bits = None
+        self.size = (0, 0)
+        self._presented_alpha = None
 
     def upload(self, rgba: "Image.Image"):
         w, h = rgba.size
@@ -954,6 +999,7 @@ class _LayeredSurface:
             self._alloc(w, h)
         data = rgba.tobytes("raw", "BGRa")  # BGRA with premultiplied alpha for UpdateLayeredWindow
         ctypes.memmove(self.bits, data, len(data))
+        self._presented_alpha = None
 
     def bounds(self):
         rc = _wt.RECT()
@@ -970,13 +1016,21 @@ class _LayeredSurface:
             return False
         if x is None or y is None:
             x, y = self.rect()
-        w, h = self.size
-        pt, sz, src = _wt.POINT(int(x), int(y)), _wt.SIZE(w, h), _wt.POINT(0, 0)
-        blend = _BLEND(0, 0, int(clamp(alpha, 0.0, 1.0) * 255), self.AC_SRC_ALPHA)   # AC_SRC_OVER, per-pixel alpha
+        pt = _wt.POINT(int(x), int(y))
+        alpha_byte = int(clamp(alpha, 0.0, 1.0) * 255)
+        if alpha_byte == self._presented_alpha:
+            # A NULL source DC moves the existing layered bitmap without copying it.
+            return bool(_U32.UpdateLayeredWindow(self.hwnd, None, ctypes.byref(pt), None, None,
+                                                 None, 0, None, 0))
+        sz, src = _wt.SIZE(*self.size), _wt.POINT(0, 0)
+        blend = _BLEND(0, 0, alpha_byte, self.AC_SRC_ALPHA)
         screen = _U32.GetDC(None)
         try:
-            return bool(_U32.UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(pt), ctypes.byref(sz),
-                                                 self.memdc, ctypes.byref(src), 0, ctypes.byref(blend),
-                                                 self.ULW_ALPHA))
+            presented = bool(_U32.UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(pt), ctypes.byref(sz),
+                                                      self.memdc, ctypes.byref(src), 0, ctypes.byref(blend),
+                                                      self.ULW_ALPHA))
+            if presented:
+                self._presented_alpha = alpha_byte
+            return presented
         finally:
             _U32.ReleaseDC(None, screen)

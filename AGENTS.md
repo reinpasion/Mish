@@ -1,6 +1,6 @@
 # Mish project instructions
 
-These instructions apply only to `reinpasion/Mish`. Mish is a local-first Python 3.12 desktop companion for Windows 11. Target hardware is a CPU-only Intel i5-1135G7 laptop with 8 GB of RAM. The current baseline is `v0.6.1` and the next milestone is `v0.7.0` (see `docs/roadmap.md` for locked `1.0.0` scope and milestones).
+These instructions apply only to `reinpasion/Mish`. Mish is a local-first Python 3.12 desktop companion for Windows 11. Target hardware is a CPU-only Intel i5-1135G7 laptop with 8 GB of RAM. The current baseline is `v0.7.0` and the next milestone is `v0.8.0` (see `docs/roadmap.md` for locked `1.0.0` scope and milestones).
 
 ## Team workflow
 
