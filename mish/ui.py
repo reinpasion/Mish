@@ -2215,7 +2215,7 @@ def _mmss(secs: float) -> str:
 class LayeredMishWindow:
     """Floating mascot, top handle and Dynamic Island on a single layered HWND."""
 
-    SIZE, DOCK_CANVAS = (240, 130), (408, 160)
+    SIZE, DOCK_CANVAS = (240, 130), (408, 176)
     FRAME_MS = 33
     ERRAND_DIVE_S, ERRAND_RETURN_S, ERRAND_TIMEOUT_MS = 0.55, 0.70, 15000
     HANDLE, HANDLE_WIDE = (150, 22), (212, 28)       # notch: resting / hovered
@@ -3102,10 +3102,10 @@ class LayeredMishWindow:
             layer.alpha_composite(sprite, ((w - sprite.width) // 2, (h - sprite.height) // 2))
         return layer
 
-    def _shell(self, w, h, scale=_SS):
+    def _shell(self, w, h, g, scale=_SS):
         """Return the rounded shell and its alpha mask, caching full-quality geometry."""
         S = scale
-        radius, flat = round(self._g["r"], 1), round(self._g["flat"], 2)
+        radius, flat = round(g["r"], 1), round(clamp(g["flat"], 0.0, 1.0), 2)
         key = (w, h, radius, flat)
         if S == _SS:
             cached = self._shell_cache.get(key)
@@ -3128,20 +3128,44 @@ class LayeredMishWindow:
             _cache_put(self._shell_cache, key, sprites, 10)
         return sprites
 
-    def _compose(self, *, shell_scale=_SS):
-        if self.docked():
-            px, py, right, bottom = self._pill_rect()
-            w, h = right - px, bottom - py
-            shell, mask = self._shell(w, h, shell_scale)
-            pill = self._draw_island(w, h) if self._dock_view == "island" else self._draw_handle(w, h)
-            pill.putalpha(ImageChops.multiply(pill.getchannel("A"), mask))
-            out = self._frame_buffer("dock", *self.DOCK_CANVAS)
-            out.alpha_composite(shell, (px, py))
-            out.alpha_composite(pill, (px, py))
+    def _compose_transition(self, canvas_size, g, artwork, *, shell_scale=_SS, body_mix=0.0):
+        """Upload a frame clipped to the changing silhouette in a fixed canvas."""
+        px, py, right, bottom = self._pill_rect(canvas_size, g)
+        w, h = right - px, bottom - py
+        name = "dock" if canvas_size == self.DOCK_CANVAS else "transition"
+        out = self._frame_buffer(name, *canvas_size)
+        if artwork == "body" and body_mix >= 1.0:
+            # Place the complete native sprite, including antialiasing and sleep effects.
+            bx, by, _, _ = self.BODY_RECT
+            out.paste(self._draw_body(*self.SIZE), (px - bx, py - by))
         else:
-            out = self._draw_body(*self.SIZE)
+            shell, mask = self._shell(w, h, g, shell_scale)
+            if artwork == "body":
+                body = self._draw_body(*self.SIZE).resize(
+                    (w, h), Image.Resampling.LANCZOS, box=self.BODY_RECT)
+                layer = body.copy()
+            elif artwork == "island":
+                layer = self._draw_island(w, h)
+            else:
+                layer = self._draw_handle(w, h)
+            layer.putalpha(ImageChops.multiply(layer.getchannel("A"), mask))
+            if artwork == "body":
+                # Blend the rounded shell into the scaled native squircle near the handoff.
+                shape = Image.alpha_composite(shell, layer)
+                shape = Image.blend(shape, body, body_mix)
+                out.paste(shape, (px, py))
+            else:
+                out.alpha_composite(shell, (px, py))
+                out.alpha_composite(layer, (px, py))
         self._sf.upload(out)
         self._frame_ready = True
+
+    def _compose(self, *, shell_scale=_SS):
+        if self.docked():
+            self._compose_transition(self.DOCK_CANVAS, self._g, self._dock_view, shell_scale=shell_scale)
+        else:
+            self._sf.upload(self._draw_body(*self.SIZE))
+            self._frame_ready = True
 
     # ------------------------------------------------------------------ placement: window + surface always move together
     def _sync_tk_geometry(self, x: int, y: int, w: int, h: int):
@@ -3197,6 +3221,9 @@ class LayeredMishWindow:
 
     # ------------------------------------------------------------------ geometry / island / timers
     def _target(self, mode: str) -> dict:
+        if mode == "float":
+            x0, y0, x1, y1 = self.BODY_RECT
+            return dict(w=x1 - x0, h=y1 - y0, r=24.0, flat=0.0, y=y0)
         if mode == "handle":
             w, h = self.HANDLE_WIDE if self._notch_wide else self.HANDLE
             return dict(w=w, h=h, r=h / 2, flat=1.0, y=0)
@@ -3223,16 +3250,21 @@ class LayeredMishWindow:
         l, t, r, _ = self._dock_mon
         return (l + r) // 2 - self.DOCK_CANVAS[0] // 2, t
 
-    def _pill_rect(self) -> tuple[int, int, int, int]:
-        w, h = round(self._g["w"]), round(self._g["h"])
-        x = round((self.DOCK_CANVAS[0] - w) / 2)
-        y = max(0, round(self._g["y"]))
+    def _pill_rect(self, canvas_size, g) -> tuple[int, int, int, int]:
+        cw, ch = canvas_size
+        w = max(1, min(cw, round(g["w"])))
+        x = round((cw - w) / 2)
+        y = max(0, min(ch - 1, round(g["y"])))
+        h = max(1, min(ch - y, round(g["h"])))
         return x, y, x + w, y + h
 
     def visible_bounds(self) -> tuple[int, int, int, int]:
         if self.docked():
             x, y = self._dock_xy()
-            x0, y0, x1, y1 = self._pill_rect()
+            x0, y0, x1, y1 = self._pill_rect(self.DOCK_CANVAS, self._g)
+        elif self._anim_on:
+            x, y = self._win_xy()
+            x0, y0, x1, y1 = self._pill_rect(self._sf.size, self._g)
         else:
             x, y = self._win_xy()
             x0, y0, x1, y1 = self.BODY_RECT
@@ -3298,7 +3330,7 @@ class LayeredMishWindow:
 
     # ------------------------------------------------------------------ top handle
     def tuck_to_top(self):
-        if self.docked() or self.errand or self._tucking:
+        if self.docked() or self.errand or self._anim_on:
             return
         sx, sy = self._win_xy()
         self._dock_mon = self._monitor_rect()
@@ -3310,11 +3342,19 @@ class LayeredMishWindow:
         if self.active_bubble and self.active_bubble.winfo_exists():
             self.active_bubble._close()
         self.eyes.set_expression("smug", 1.0)
+        self._notch_wide = False
+        source, target = self._target("float"), self._target("handle")
+        self._g = source
         self._tucking = self._anim_on = True
         self._anim_tok += 1
 
         def frame(t):
             e = smoothstep(t)
+            self._g = {key: start + (target[key] - start) * e for key, start in source.items()}
+            artwork = "body" if t < 0.55 else "handle"
+            self._compose_transition(self.SIZE, self._g, artwork,
+                                     shell_scale=self.MORPH_SS if t < 1.0 else _SS,
+                                     body_mix=1.0 - smoothstep(e / smoothstep(0.55)))
             self._place(sx + (x - sx) * e, sy + (top - sy) * e)
 
         self._animate(0.34, frame, self._finish_tuck, token=self._anim_tok, frame_ms=self.MORPH_FRAME_MS)
@@ -3337,7 +3377,12 @@ class LayeredMishWindow:
         if self.docked():
             self.pop_out(immediate=True)
         elif self._anim_on:
+            x, y = self._win_xy() if self._tucking else self._float_target
             self._anim_tok += 1
+            self._g = self._target("float")
+            self._compose()
+            self._place(x, y)
+            self._sync_tk_geometry(x, y, *self.SIZE)
             self._tucking = self._anim_on = False
             self._dock_mon = self._isl = None
             self._invalidate()
@@ -3353,22 +3398,20 @@ class LayeredMishWindow:
         if start_docked:
             session = self._summoned_chat = {"opening": 0, "pending": 0, "pop_started": 0}
             self.root.after(150, self._restore_summoned_dock, session)
-        if session is None:
-            self.root.after(40, self.open_chat_dialog)
-            return
-
-        session["opening"] += 1
+        if session is not None:
+            session["opening"] += 1
 
         def open_when_settled():
             if self._anim_on:
                 self.root.after(12, open_when_settled)
                 return
-            if self._summoned_chat is session and self.docked() and not session["pop_started"]:
-                session["pop_started"] = 1
-                self.pop_out(preserve_chat=True)
-                self.root.after(12, open_when_settled)
-                return
-            session["opening"] -= 1
+            if session is not None:
+                if self._summoned_chat is session and self.docked() and not session["pop_started"]:
+                    session["pop_started"] = 1
+                    self.pop_out(preserve_chat=True)
+                    self.root.after(12, open_when_settled)
+                    return
+                session["opening"] -= 1
             self.open_chat_dialog()
 
         if start_docked:
@@ -3404,6 +3447,10 @@ class LayeredMishWindow:
         if not self.docked():
             return
         l, t, r, _ = self._monitor_rect()
+        source = dict(self._g)
+        artwork = self._dock_view
+        source_scale = self.MORPH_SS if self._anim_on else _SS
+        fixed_dock = artwork == "island" or round(source["w"]) > self.SIZE[0]
         island = self._isl if self._mode == "island" and self._isl_after is not None else None
         expires = self._isl_end
         is_timer = self._bubble_is_timer
@@ -3429,25 +3476,46 @@ class LayeredMishWindow:
                     self.show_speech_bubble(island["text"], remaining, timer=is_timer)
 
             self.root.after(60, carry_message)
+
         x, target_y = self._float_target
-        y = target_y if immediate else t
+        target = self._target("float")
         self._anim_tok += 1
         self._mode = "float"
-        self._anim_on = not immediate
-        self._compose()
-        self._apply(x, y)
-        self._sync_tk_geometry(x, y, *self.SIZE)
-        if immediate:
-            done()
-            return
-
-        def frame(progress):
-            self._place(x, y + (target_y - y) * ease_out_back(progress))
 
         def finish():
+            self._g = self._target("float")
+            self._compose()
+            self._place(x, target_y)
             self._sync_tk_geometry(x, target_y, *self.SIZE)
             self._anim_on = False
             done()
+
+        if immediate:
+            finish()
+            return
+
+        self._anim_on = True
+        if fixed_dock:
+            canvas = self.DOCK_CANVAS
+            stage_x, stage_y = self._dock_xy()
+            target["y"] += target_y - stage_y
+            travel = 0
+        else:
+            canvas = self.SIZE
+            stage_x, stage_y = x, t
+            travel = target_y - stage_y
+            self._compose_transition(canvas, source, artwork, shell_scale=source_scale)
+            self._apply(stage_x, stage_y)
+            self._sync_tk_geometry(stage_x, stage_y, *canvas)
+
+        def frame(progress):
+            e = ease_out_back(progress, 0.7)
+            self._g = {key: start + (target[key] - start) * e for key, start in source.items()}
+            show_body = progress >= 0.45 or (artwork == "island" and self._g["w"] <= 220)
+            self._compose_transition(canvas, self._g, "body" if show_body else artwork,
+                                     shell_scale=self.MORPH_SS if progress < 1.0 else _SS,
+                                     body_mix=smoothstep((progress - 0.45) / 0.55))
+            self._place(stage_x, stage_y + travel * e)
 
         self._animate(0.42, frame, finish, token=self._anim_tok, frame_ms=self.MORPH_FRAME_MS)
 
