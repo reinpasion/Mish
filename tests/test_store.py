@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mish import win_utils
+from mish import store as store_module, win_utils
 from mish.config import DEADLINE_REMINDER_ANCHORS, FACT_LIMIT, MAX_RENAGS, RENAG_INTERVAL, TASK_SNOOZE_S
 from mish.store import Store
 
@@ -65,7 +65,7 @@ def test_upcoming_nag_repeats_without_using_overdue_allowance(open_store, monkey
     start = NOW.timestamp()
     task = store.add_task("Upcoming", NOW + timedelta(hours=1))
     interval = DEADLINE_REMINDER_ANCHORS[0][1]
-    monkeypatch.setattr(win_utils.random, "uniform", lambda low, high: low)
+    monkeypatch.setattr(store_module.random, "uniform", lambda low, high: low)
 
     assert store.due_for_nag(start) == []
     assert store.due_for_nag(start + interval - 1) == []
@@ -102,7 +102,7 @@ def test_snooze_defers_already_planned_nag(open_store, monkeypatch):
     store = open_store()
     task = store.add_task("Late", NOW - timedelta(hours=1))
     now = NOW.timestamp()
-    monkeypatch.setattr(win_utils, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(store_module, "time", SimpleNamespace(time=lambda: now))
     [(snapshot, overdue)] = store.due_for_nag(now)
 
     snoozed = store.snooze_task(task["id"])
@@ -147,7 +147,7 @@ def test_daily_decay_caps_long_gaps_and_runs_once_per_day(open_store, monkeypatc
         def today(cls):
             return cls(2026, 1, 15)
 
-    monkeypatch.setattr(win_utils, "date", FixedDate)
+    monkeypatch.setattr(store_module, "date", FixedDate)
     store = open_store()
     store.add_fact("old strong fact", strength=45)
     store.add_fact("temporary fact", strength=31)

@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mish import brain, config
+from mish import brain, commands, config
 
 REPLY_TOKENS = 72
 TEMPLATE_TOKENS = 16
@@ -128,8 +128,8 @@ def test_focus_tasks_and_facts_route_without_model(dummy_mish):
 
 def test_app_commands_route_without_model_or_launching_apps(dummy_mish, monkeypatch):
     launch = Mock(return_value=True)
-    monkeypatch.setattr(brain, "launch_app", launch)
-    monkeypatch.setattr(brain, "_known_apps", lambda: {"test-tool": True})
+    monkeypatch.setattr(commands, "launch_app", launch)
+    monkeypatch.setattr(commands, "_known_apps", lambda: {"test-tool": True})
     mish = dummy_mish
 
     mish._route_input("!open notepad")

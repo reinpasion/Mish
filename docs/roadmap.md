@@ -1,6 +1,6 @@
 # Mish Roadmap to 1.0.0
 
-Current baseline: `v0.7.0`  
+Current baseline: `v0.8.0`\
 Target platform: 64-bit Windows 11, CPU-only laptop (Intel i5-1135G7 / 8 GB RAM)  
 Distribution target: Standalone Windows `.exe` (GGUF model downloaded separately)
 
@@ -46,13 +46,10 @@ Do not add or expand these until `1.0.0` ships:
 - **Delete legacy dual renderer:** Remove `RobotFaceWindow`'s dead Tk-Canvas / `-transparentcolor` / `btn_gear` / `tk.Menu` stack so `LayeredMishWindow` stands alone without `_wma_proxy` hacks.
 - **Exit gate:** Zero motion trails, stuck frames, or offsets across 50× float↔handle↔island morphs, fast dragging across mixed-DPI multi-monitor setups (e.g., 125% laptop + 100% external), `Alt+M` summon, speech bubbles, sleep/wake, and fullscreen apps.
 
-### Phase 2 — `v0.8.0`: De-Monolith, Dependency Diet & Test Safety Net
+### Phase 2 — `v0.8.0`: De-Monolith, Dependency Diet & Test Safety Net *(Done)*
 *Goal: Make the codebase safe to change and light enough to freeze cleanly into an `.exe`.*
 
-- **Split monoliths along clear module boundaries:**
-  - `mish/ui.py` (~4,259 lines) → `surface.py` (layered renderer & sprites), `widgets.py` (Pillow UI controls), `panels.py` (`MishPanel`, Tasks, Connections, Settings, DevConsole), `app.py` (tray, hotkey, startup/shutdown).
-  - `mish/brain.py` (~2,442 lines) → `llm.py` (GGUF lifecycle & token budget), `commands.py` (deterministic router & `!` commands), `companion.py` (mood/profiles/focus/ambient loops), `settings.py`.
-  - Move `Store` completely out of `mish/win_utils.py` into `mish/store.py`.
+- **Split the monoliths.** Desktop startup, panels, controls, sprites, and window motion now have dedicated modules. Companion state, commands, canned replies, GGUF inference, and settings have separate modules. `brain.py` and `ui.py` retain compatibility imports, and memory persistence lives in `store.py`. See [Mish architecture](architecture.md) for the module map.
 - **Prune parked scope & heavy packages:**
   - Remove dead Vision menu items / `observe_loop` startup, park Microsoft/voice/auto-email code paths from default startup, and replace `APScheduler` + `SQLAlchemy` with a tiny built-in polling thread for Blackboard + Google sync (major RAM & `.exe` size reduction).
 - **Add headless `pytest` suite (no Tk or GGUF needed):**
@@ -61,7 +58,7 @@ Do not add or expand these until `1.0.0` ships:
   - `Store` task ordering, snoozing, nag cadence, fact decay, and atomic persistence.
   - `Brain` prompt token-budget fitting (`768` lite / `1536` main) and `clean_reply`.
   - `Settings._clean` validation and corrupt JSON recovery.
-- **Exit gate:** No source file > ~800 lines, `pytest` passes in <5 s, all locks and runtime boundaries from `docs/architecture.md` preserved.
+- **Exit gate:** Every Python source file is at most 800 lines, the 64 headless tests pass in under 5 seconds, and the existing locks and runtime boundaries are preserved.
 
 ### Phase 3 — `v0.9.0` (Beta): Daily-Driver Polish & Hardware Budget
 *Goal: Prove stability on target hardware before packaging.*

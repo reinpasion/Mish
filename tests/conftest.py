@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mish import brain, config, integrations, win_utils
+from mish import brain, canned, commands, companion, config, integrations, llm, local_io, win_utils
 from mish.integrations import blackboard, google_sync, scheduler
 
 
@@ -20,16 +20,16 @@ def isolated_data_dir(tmp_path, monkeypatch):
     def data_dir():
         return tmp_path
 
-    for module in (config, brain, win_utils):
+    for module in (config, canned, commands, companion, llm, local_io):
         monkeypatch.setattr(module, "DATA_DIR", tmp_path)
     for module in (config, blackboard, google_sync, scheduler):
         monkeypatch.setattr(module, "user_data_dir", data_dir)
 
     for name in ("tkinter", "_tkinter", "llama_cpp"):
         monkeypatch.setitem(sys.modules, name, None)
-    monkeypatch.setattr(brain, "_pick_model", forbidden_side_effect)
+    monkeypatch.setattr(llm, "_pick_model", forbidden_side_effect)
     monkeypatch.setattr(brain.Brain, "_load", forbidden_side_effect)
-    monkeypatch.setattr(brain, "winsound", None)
+    monkeypatch.setattr(companion, "winsound", None)
     monkeypatch.setattr(win_utils, "_spawn", forbidden_side_effect)
     monkeypatch.setattr(subprocess, "Popen", forbidden_side_effect)
     monkeypatch.setattr(os, "startfile", forbidden_side_effect, raising=False)
@@ -60,7 +60,7 @@ def dummy_mish(isolated_data_dir, monkeypatch):
     brain_class = brain.Brain
     hub = Mock(spec=scheduler.AutomationHub)
     hub.start.side_effect = forbidden_side_effect
-    monkeypatch.setattr(brain, "Brain", make_brain)
+    monkeypatch.setattr(companion, "Brain", make_brain)
     monkeypatch.setattr(brain.Mish, "generate", forbidden_side_effect)
     monkeypatch.setattr(integrations, "AutomationHub", Mock(return_value=hub))
 
