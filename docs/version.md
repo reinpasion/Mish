@@ -1,0 +1,9 @@
+# Mish version history
+
+The app version comes from `__version__` in [mish/config.py](../mish/config.py). Add confirmed release notes here when a version ships.
+
+| Version | Recorded change |
+|---|---|
+| `0.6.1` | Unified `MishPanel` for Tasks/Connections/Settings, smarter prompt token-budget trimming, nudge pause support, safer Google token & scheduler handling, `_LayeredSurface` cleanup, `requirements.txt`, and locked `1.0.0` roadmap. |
+| `0.6.00` | The 0.6 update touched command handling, task storage, integrations, and the desktop UI, and introduced a voice module. Commit `66bf0b2`. |
+| `0.5.70` | The faster-startup update reworked startup across the companion, desktop UI, and integrations. Commit `5d33c8d`. |

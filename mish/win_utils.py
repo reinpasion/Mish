@@ -154,14 +154,14 @@ def get_active_window_info():
         return "Unknown Window", ""
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
 def idle_seconds() -> float:
     try:
-        class LASTINPUTINFO(ctypes.Structure):
-            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-        info = LASTINPUTINFO()
+        info = _LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(info)
-        ctypes.windll.kernel32.GetTickCount.restype = ctypes.c_uint
         if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
             return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
     except Exception:
@@ -799,10 +799,13 @@ class Store:
                 self.save()
 
     # ---- chat history, screen notes, usage stats ------------------------------
-    def add_history(self, role: str, content: str):
+    def add_exchange(self, question: str, answer: str):
         with self.lock:
             self._check_open()
-            self.data["chat_history"] = (self.data["chat_history"] + [{"role": role, "content": content}])[-12:]
+            self.data["chat_history"] = self.data["chat_history"][-10:] + [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": answer},
+            ]
             self.save()
 
     def add_activity(self, text: str):
@@ -915,6 +918,8 @@ class _LayeredSurface:
         screen = _U32.GetDC(None)
         try:
             self.memdc = _G32.CreateCompatibleDC(screen)
+            if not self.memdc:
+                raise OSError("Could not create the layered-window memory DC")
             bmi = _BMI()
             bmi.header.biSize = ctypes.sizeof(_BMIH)
             bmi.header.biWidth, bmi.header.biHeight = w, -h          # negative = top-down rows
@@ -922,9 +927,16 @@ class _LayeredSurface:
             bits = _VP()
             self.bmp = _G32.CreateDIBSection(screen, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
             self.bits = bits.value
+            if not self.bmp or not self.bits:
+                raise OSError("Could not allocate the layered-window bitmap")
+            self.old = _G32.SelectObject(self.memdc, self.bmp)
+            if not self.old:
+                raise OSError("Could not select the layered-window bitmap")
+        except OSError:
+            self.free()
+            raise
         finally:
             _U32.ReleaseDC(None, screen)
-        self.old = _G32.SelectObject(self.memdc, self.bmp)
         self.size = (w, h)
 
     def free(self):
@@ -940,8 +952,7 @@ class _LayeredSurface:
         w, h = rgba.size
         if (w, h) != self.size or not self.bits:
             self._alloc(w, h)
-        r, g, b, a = rgba.convert("RGBa").split()                   # premultiplied alpha
-        data = Image.merge("RGBA", (b, g, r, a)).tobytes()          # -> BGRA byte order
+        data = rgba.tobytes("raw", "BGRa")  # BGRA with premultiplied alpha for UpdateLayeredWindow
         ctypes.memmove(self.bits, data, len(data))
 
     def bounds(self):

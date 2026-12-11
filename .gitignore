@@ -10,3 +10,10 @@ MishData/
 *.bak
 .venv/
 venv/
+/.local/
+/models/README_MODELS.txt
+/memory.json
+/settings.json
+/credentials.json
+/google_token.json
+/ms_token.json

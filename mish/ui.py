@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageTk
 
-from .config import AUTO_SLEEP_TIMEOUT, FOCUS_DEFAULT_MIN, HOTKEY_MOD, HOTKEY_VK, user_data_dir
+from .config import AUTO_SLEEP_TIMEOUT, FOCUS_DEFAULT_MIN, HOTKEY_MOD, HOTKEY_VK, __version__, user_data_dir
 from .eyes import (
     EXPRESSIONS,
     GLYPHS,
@@ -46,6 +46,7 @@ from .win_utils import (
     parse_when,
 )
 from .brain import EYE_PRESETS, Mish
+from .store import task_due
 from . import voice
 
 # ---- easing curves: t runs 0 -> 1 ----------------------------------------------------
@@ -814,8 +815,7 @@ class RoundedCard(tk.Canvas):
     config = configure
 
     def sync(self):
-        """Set the canvas height from the content right now. _HudPanel calls this before the first paint, because
-        <Configure> events are not delivered by update_idletasks()."""
+        """Set the canvas height to fit the card contents."""
         try:
             want = self.body.winfo_reqheight() + 2 * self._pad
             if int(self.cget("height")) != want:
@@ -1200,42 +1200,18 @@ class MiniPreview(_PilCanvas):
 # ===================================================================== PIL widgets (END)
 
 
-class _HudPanel(tk.Toplevel):
-    """Base for every HUD popover: 14px RoundedShell chrome, theme palette from face.theme, rebuild() on theme
-    change. Subclasses implement _build(body) (+ _snapshot()/_restore() to keep typed text across a rebuild).
-    The panel is measured and sized before it is shown, so it opens at its final width and height."""
-    WIDTH, INSET = 340, 5
-    BOTTOM_PAD = 12                                # space under the last row, same on every panel
+class _HudPanel(tk.Frame):
+    """Shared frame for the Tasks, Connections, and appearance controls."""
+    WIDTH = 340
+    BOTTOM_PAD = 12
 
-    def __init__(self, face):
-        super().__init__(face.root)
+    def __init__(self, parent, face):
         self.face = face
-        self._geo_set, self._tick_id = False, None
-        self._fitting, self._last_h = False, 0
-        self.withdraw()
-        self.overrideredirect(True)
-        self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.97)
+        self._tick_id = None
         self.c = self._palette()
-        self.shell = RoundedShell(self, face.theme, radius=14, inset=self.INSET)
-        self.shell.pack(fill="both", expand=True)
-        self.body = self.shell.body
-        l, t, r, _b = face._monitor_rect()
-        wx, wy = face._win_xy()
-        x = wx + face.root.winfo_width() + 12
-        if x + self.WIDTH > r:
-            x = max(l + 10, wx - self.WIDTH - 12)
-        self._pos = (int(x), int(max(t + 10, wy)))
-        self._build(self.body)
-        self._fit()                                # full size BEFORE the first paint
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.body.bind("<Configure>", lambda _e: self._fit(), add="+")
-        self.deiconify()
-        self.after_idle(self._fit)                 # cheap safety passes for late font / wrap changes
-        self.after(80, self._fit)
-        self.focus_force()
+        super().__init__(parent, bg=self.c["bg"])
+        self._build(self)
 
-    # ---- palette / sizing / rebuild ----
     def _palette(self) -> dict:
         c = ui_colors(self.face.theme, self.face.eye_col)
         light = c["light"]
@@ -1243,49 +1219,15 @@ class _HudPanel(tk.Toplevel):
         c["amber"] = "#d97706" if light else "#fbbf24"
         return c
 
-    def _sync_cards(self, widget):
-        """Post-order walk: inner cards (input wells) are sized before the cards that contain them."""
-        for ch in widget.winfo_children():
-            self._sync_cards(ch)
-            if isinstance(ch, RoundedCard):
-                ch.sync()
-
-    def _fit(self):
-        if self._fitting:
-            return
-        self._fitting = True
-        try:
-            for _ in range(3):                     # nested cards need a geometry pass between syncs
-                self._sync_cards(self.body)
-                self.update_idletasks()
-            h = min(self.body.winfo_reqheight() + 2 * self.shell._inset, self.face.root.winfo_screenheight() - 40)
-            if not self._geo_set:
-                self._geo_set = True
-                self._last_h = h
-                self.geometry(f"{self.WIDTH}x{h}+{self._pos[0]}+{self._pos[1]}")
-            elif h != self._last_h:
-                self._last_h = h
-                self.geometry(f"{self.WIDTH}x{h}")
-        except tk.TclError:
-            pass
-        finally:
-            self._fitting = False
-
     def rebuild(self):
-        """Re-skin in place (theme / accent changed). Keeps position and any typed text."""
-        try:
-            if not self.winfo_exists():
-                return
-            snap = self._snapshot()
-            for w in self.body.winfo_children():
-                w.destroy()
-            self.c = self._palette()
-            self.shell.retheme(self.face.theme)
-            self._build(self.body)
-            self._restore(snap)
-            self._fit()
-        except tk.TclError:
-            pass
+        """Re-skin the embedded controls and preserve any unsubmitted input."""
+        snap = self._snapshot()
+        for child in self.winfo_children():
+            child.destroy()
+        self.c = self._palette()
+        self.configure(bg=self.c["bg"])
+        self._build(self)
+        self._restore(snap)
 
     def _snapshot(self) -> dict:
         return {}
@@ -1303,12 +1245,6 @@ class _HudPanel(tk.Toplevel):
         head.pack(fill="x", padx=14, pady=(12, 8))
         lbl = tk.Label(head, text=title, bg=c["bg"], fg=c["accent"], font=("Consolas", 9, "bold"), anchor="w")
         lbl.pack(side="left")
-        close = tk.Label(head, text="\u2715", bg=c["bg"], fg=c["muted"], cursor="hand2", font=("Segoe UI", 10))
-        close.pack(side="right")
-        close.bind("<Button-1>", lambda e: self.destroy())
-        close.bind("<Enter>", lambda e: close.configure(fg=c["rose"]))
-        close.bind("<Leave>", lambda e: close.configure(fg=c["muted"]))
-        _make_draggable(self, head, lbl)
         return lbl
 
     def _card(self, parent, caption: str = "", pady=(0, 8)):
@@ -1349,9 +1285,9 @@ class TaskPanel(_HudPanel):
     LIST_H = 250
     HINT = ""
 
-    def __init__(self, face):
+    def __init__(self, parent, face):
         self.store, self._sig = face.mish.store, None
-        super().__init__(face)
+        super().__init__(parent, face)
         self._tick()
 
     def _snapshot(self) -> dict:
@@ -1367,7 +1303,7 @@ class TaskPanel(_HudPanel):
     def _build(self, body):
         c, th, acc = self.c, self.face.theme, self.face.eye_col
         self._sig = None
-        self.header = self._header(body, "ACTIVE TASKS [0]")
+        self.header = self._header(body, "Tasks (0)")
         bar = tk.Frame(body, bg=c["bg"])
         bar.pack(fill="x", padx=14)
         PillButton(bar, "Add", self.add, th, acc, kind="primary", height=30, px=9, bg=c["bg"]).pack(side="right", padx=(8, 0))
@@ -1388,7 +1324,6 @@ class TaskPanel(_HudPanel):
         self._wheel(self.canvas)
         self._wheel(self.rows)
         self.refresh()
-        self.entry.focus_force()
 
     def _wheel(self, w):
         w.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-e.delta / 120), "units"), add="+")
@@ -1423,22 +1358,23 @@ class TaskPanel(_HudPanel):
     # ---- list ----
     def refresh(self):
         tasks = self.store.pending()
-        sig = [(t["id"], t["text"], fmt_due(t["due"]) if t["due"] else "") for t in tasks]
+        rows = [(task, fmt_due(due.isoformat()) if (due := task_due(task)) else "") for task in tasks]
+        sig = [(task["id"], task["text"], deadline) for task, deadline in rows]
         if sig == self._sig:
             return
         self._sig = sig
         for w in self.rows.winfo_children():
             w.destroy()
-        self.header.configure(text=f"ACTIVE TASKS [{len(tasks)}]")
+        self.header.configure(text=f"Tasks ({len(tasks)})")
         if not tasks:
             lbl = tk.Label(self.rows, text="Nothing to do. Suspicious.", bg=self.c["card"], fg=self.c["muted"],
                            font=("Segoe UI", 10))
             lbl.pack(anchor="w", padx=8, pady=10)
             self._wheel(lbl)
-        for t in tasks:
-            self._row(t)
+        for task, deadline in rows:
+            self._row(task, deadline)
 
-    def _row(self, task):
+    def _row(self, task, deadline):
         c = self.c
         row = tk.Frame(self.rows, bg=c["card"])
         row.pack(fill="x", pady=1)
@@ -1452,9 +1388,8 @@ class TaskPanel(_HudPanel):
                        anchor="w", justify="left", wraplength=190)
         txt.pack(fill="x")
         ws = [row, chk, rm, info, txt]
-        if task["due"]:
-            label = fmt_due(task["due"])
-            badge = tk.Label(info, text=label, bg=c["card"], fg=c["rose"] if "overdue" in label else c["muted"],
+        if deadline:
+            badge = tk.Label(info, text=deadline, bg=c["card"], fg=c["rose"] if "overdue" in deadline else c["muted"],
                              font=("Segoe UI", 8), anchor="w")
             badge.pack(fill="x")
             ws.append(badge)
@@ -1473,7 +1408,8 @@ class TaskPanel(_HudPanel):
         try:
             if not self.winfo_exists():
                 return
-            self.refresh()
+            if self.winfo_viewable():
+                self.refresh()
             self._tick_id = self.after(1000, self._tick)
         except tk.TclError:
             pass
@@ -1484,16 +1420,16 @@ class CustomizeStudio(_HudPanel):
     SHAPES = (("Pill", "pill"), ("Round", "round"), ("Slim", "slim"), ("Visor", "visor"), ("Square", "square"))
     THEMES_OPTS = (("Auto", "auto"), ("Dark", "dark"), ("Light", "light"))
     @property
-    def INNER(self) -> int:                        # panel width - shell insets - 2*14 outer pad - 2*10 card pad
-        return self.WIDTH - 2 * self.shell._inset - 2 * 14 - 2 * 10
-    def __init__(self, face):
+    def INNER(self) -> int:                        # panel width minus outer and card padding
+        return self.WIDTH - 2 * 14 - 2 * 10
+
+    def __init__(self, parent, face):
         self.s = face.settings
-        super().__init__(face)
+        super().__init__(parent, face)
 
     def _build(self, body):
         s, c, th, acc = self.s, self.c, self.face.theme, self.face.eye_col
         W = self.INNER
-        self.title_lbl = self._header(body, "MISH // STUDIO")
 
         pv = self._card(body)                                         # live preview
         self.preview = MiniPreview(pv.body, W, 96, th, acc, s["eye"], self.face._effective_eye_shape(),
@@ -1538,7 +1474,6 @@ class CustomizeStudio(_HudPanel):
         foot = tk.Frame(body, bg=c["bg"])
         foot.pack(fill="x", padx=14, pady=(6, self.BOTTOM_PAD))
         PillButton(foot, "Reset", self._reset, th, acc, height=28, bg=c["bg"]).pack(side="left")
-        PillButton(foot, "Done", self.destroy, th, acc, kind="primary", height=28, bg=c["bg"]).pack(side="right")
 
     # ---- state ----
     def change(self, **kw):
@@ -1552,7 +1487,7 @@ class CustomizeStudio(_HudPanel):
 
     def _custom(self):
         from tkinter import colorchooser                  # the one native dialog left: Windows has no dark picker
-        _rgb, picked = colorchooser.askcolor(color=self.s["eye"], parent=self, title="Glow colour")
+        _rgb, picked = colorchooser.askcolor(color=self.s["eye"], parent=self.winfo_toplevel(), title="Glow colour")
         if picked:
             self.change(eye=picked)
 
@@ -1583,11 +1518,11 @@ class ConnectionsPanel(_HudPanel):
     """MISH // CONNECTIONS: Blackboard, Google & Microsoft, on the shared themed widgets."""
     WIDTH = 360
 
-    def __init__(self, face):
+    def __init__(self, parent, face):
         self._status = None
         self._pending = False
         self._queued_action = None
-        super().__init__(face)
+        super().__init__(parent, face)
         self._tick()
 
     def _snapshot(self) -> dict:
@@ -1598,7 +1533,7 @@ class ConnectionsPanel(_HudPanel):
 
     def _restore(self, snap: dict):
         for key, ent in (("bb", self.bb_entry), ("ms", self.ms_entry)):
-            if snap.get(key):
+            if key in snap:
                 ent.delete(0, "end")
                 ent.insert(0, snap[key])
 
@@ -1616,7 +1551,7 @@ class ConnectionsPanel(_HudPanel):
 
     def _build(self, body):
         c, th, acc = self.c, self.face.theme, self.face.eye_col
-        self._header(body, "MISH // CONNECTIONS")
+        self._header(body, "Connections")
         self.status_bar = tk.Label(body, text="Manage external calendars, mail & deadlines", bg=c["bg"], fg=c["muted"],
                                    font=("Segoe UI", 8), anchor="w")
         self.status_bar.pack(fill="x", padx=16, pady=(0, 8))
@@ -1714,7 +1649,7 @@ class ConnectionsPanel(_HudPanel):
 
     def _pick_google_json(self):
         from tkinter import filedialog
-        path = filedialog.askopenfilename(parent=self, title="Select Google credentials.json",
+        path = filedialog.askopenfilename(parent=self.winfo_toplevel(), title="Select Google credentials.json",
                                           filetypes=[("JSON files", "*.json")])
         if not path:
             return
@@ -1801,10 +1736,235 @@ class ConnectionsPanel(_HudPanel):
         try:
             if not self.winfo_exists():
                 return
-            self._run_hub_task()
+            if self.winfo_viewable():
+                self._run_hub_task()
             self._tick_id = self.after(1500, self._tick)
         except tk.TclError:
             pass
+
+class MishPanel(tk.Toplevel):
+    """One window for the sidebar sections and the existing Mish controls."""
+    SECTIONS = ("Home", "Memory", "Recent", "Tasks", "Connections", "Settings")
+
+    def __init__(self, face, section="Home"):
+        super().__init__(face.root)
+        self.face = face
+        self.section = section
+        self.pages = {}
+        self._status_job = None
+        self._status_text = ""
+        self._settings_wheel_delta = 0
+        self.withdraw()
+        self.title("Mish Panel")
+        self.geometry("720x600")
+        self.minsize(590, 420)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.bind("<MouseWheel>", self._scroll_settings)
+
+        self.sidebar = tk.Frame(self, width=128)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        self.divider = tk.Frame(self, width=1)
+        self.divider.pack(side="left", fill="y")
+        self.content = tk.Frame(self)
+        self.content.pack(side="left", fill="both", expand=True)
+
+        self.footer = tk.Frame(self.sidebar)
+        self.footer.pack(side="bottom", fill="x", padx=10, pady=(4, 12))
+        self.sidebar_status = tk.Label(self.footer, anchor="w", justify="left", font=("Segoe UI", 9))
+        self.sidebar_status.pack(fill="x")
+
+        image = create_icon_image().resize((42, 42), Image.Resampling.LANCZOS)
+        self._icon = ImageTk.PhotoImage(image, master=self)
+        self.mascot = tk.Label(self.footer, image=self._icon, borderwidth=0)
+        self.mascot.pack(pady=(6, 0))
+
+        self.nav = {}
+        for name in self.SECTIONS:
+            button = tk.Button(self.sidebar, text=name, anchor="w", padx=10, pady=5, relief="flat",
+                               font=("Segoe UI", 10), cursor="hand2", borderwidth=0,
+                               highlightthickness=0, default="disabled",
+                               command=lambda section=name: self.show_section(section))
+            button.pack(fill="x", padx=10, pady=(8 if name == "Home" else 1, 1))
+            self.nav[name] = button
+
+        self.rebuild()
+        self._tick_status()
+        self.deiconify()
+
+    def rebuild(self):
+        self.c = ui_colors(self.face.theme, self.face.eye_col)
+        self.configure(bg=self.c["bg"])
+        self.sidebar.configure(bg=self.c["card"])
+        self.divider.configure(bg=self.c["line"])
+        self.content.configure(bg=self.c["bg"])
+        self.footer.configure(bg=self.c["card"])
+        status_fg = _mixhex(self.c["text"], self.c["muted"], 0.38)
+        self.sidebar_status.configure(bg=self.c["card"], fg=status_fg)
+        self.mascot.configure(bg=self.c["card"])
+
+        for section, page in tuple(self.pages.items()):
+            if section in ("Home", "Memory", "Recent"):
+                page.destroy()
+                del self.pages[section]
+            elif section == "Settings":
+                page.configure(bg=self.c["bg"])
+                self.settings_canvas.configure(bg=self.c["bg"])
+                self.settings_body.configure(bg=self.c["bg"])
+                self.settings_heading.configure(bg=self.c["bg"], fg=self.c["text_hi"])
+                self.studio.rebuild()
+            else:
+                page.rebuild()
+        self.show_section()
+
+    def _tick_status(self):
+        mish = self.face.mish
+        brain = mish.brain
+        with mish._mood_lock:
+            profile = mish.active_profile
+        model = "loaded" if brain.model_name else "unloaded"
+        load = "heavy" if mish.heavy_mode else "normal"
+        text = (f"Mish v{__version__}\nProfile: {profile}\nBrain: {brain.want}\n"
+                f"Context: {brain.context_window}\nModel: {model}\nLoad: {load}")
+        if text != self._status_text:
+            self._status_text = text
+            self.sidebar_status.configure(text=text)
+        self._status_job = self.after(1000, self._tick_status)
+
+    def destroy(self):
+        if self._status_job is not None:
+            self.after_cancel(self._status_job)
+            self._status_job = None
+        super().destroy()
+
+    def _button(self, parent, text, action):
+        return PillButton(parent, text, action, self.face.theme, self.face.eye_col,
+                          height=30, px=11, bg=self.c["bg"])
+
+    def _heading(self, parent, text):
+        return tk.Label(parent, text=text, bg=self.c["bg"], fg=self.c["text_hi"],
+                        anchor="w", font=("Segoe UI", 14, "bold"))
+
+    def show_section(self, section=None):
+        section = self.section if section is None else section
+        if section != self.section:
+            self._settings_wheel_delta = 0
+            if self.section in self.pages:
+                self.pages[self.section].pack_forget()
+        self.section = section
+        if section not in self.pages:
+            self.pages[section] = self._make_page(section)
+        self.pages[section].pack(fill="both", expand=True)
+        c = self.c
+        for name, button in self.nav.items():
+            selected = name == section
+            button.configure(bg=c["hover"] if selected else c["card"],
+                             fg=c["text_hi"] if selected else c["text"],
+                             activebackground=c["hover"], activeforeground=c["text_hi"])
+        self.refresh()
+
+    def _make_page(self, section):
+        if section == "Tasks":
+            return TaskPanel(self.content, self.face)
+        if section == "Connections":
+            return ConnectionsPanel(self.content, self.face)
+        if section == "Settings":
+            return self._make_settings()
+
+        c = self.c
+        page = tk.Frame(self.content, bg=c["bg"], padx=16, pady=14)
+        self._heading(page, section).pack(anchor="w", pady=(0, 10))
+        if section == "Home":
+            self.home_status = tk.Label(page, bg=c["bg"], fg=c["text"],
+                                        anchor="w", font=("Segoe UI", 11))
+            self.home_status.pack(fill="x", pady=(0, 10))
+            for text, action in (("Chat", self.face.summon),
+                                 ("Look at Screen", lambda: self.face.mish.observe_async(force=True)),
+                                 ("Stats", lambda: self.face.show_speech_bubble(self.face.mish.stats_text()))):
+                self._button(page, text, action).pack(anchor="w", pady=(0, 6))
+            return page
+
+        viewer = tk.Frame(page, bg=c["bg"])
+        viewer.pack(fill="both", expand=True)
+        scrollbar = tk.Scrollbar(viewer)
+        scrollbar.pack(side="right", fill="y")
+        viewer_text = tk.Text(viewer, width=1, height=1, wrap="word", bg=c["card"], fg=c["text"],
+                              font=("Segoe UI", 11), padx=12, pady=10, spacing2=2, spacing3=4,
+                              relief="flat", borderwidth=0, highlightthickness=1,
+                              highlightbackground=c["line"], highlightcolor=c["accent"],
+                              yscrollcommand=scrollbar.set)
+        viewer_text.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=viewer_text.yview)
+        self._button(page, "Refresh", self.refresh).pack(anchor="w", pady=(8, 0))
+        if section == "Memory":
+            self.memory = viewer_text
+        else:
+            self.recent = viewer_text
+        return page
+
+    def _make_settings(self):
+        page = tk.Frame(self.content, bg=self.c["bg"])
+        scrollbar = tk.Scrollbar(page)
+        scrollbar.pack(side="right", fill="y")
+        canvas = self.settings_canvas = tk.Canvas(page, bg=self.c["bg"], highlightthickness=0,
+                                                   yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=canvas.yview)
+        body = self.settings_body = tk.Frame(canvas, bg=self.c["bg"])
+        item = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(item)))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(item, width=event.width))
+
+        self.settings_heading = self._heading(body, "Settings")
+        self.settings_heading.pack(anchor="w", padx=14, pady=(12, 6))
+        self.studio = CustomizeStudio(body, self.face)
+        self.studio.pack(fill="x")
+        return page
+
+    def _scroll_settings(self, event):
+        if self.section != "Settings" or not event.delta:
+            return
+        # The wheel event can be delivered to a focused widget on Windows.
+        target = self.winfo_containing(event.x_root, event.y_root)
+        page = self.pages["Settings"]
+        while target is not None and target is not page:
+            target = target.master
+        if target is None:
+            return
+        self._settings_wheel_delta += event.delta
+        steps = int(self._settings_wheel_delta / 120)
+        if steps:
+            self.settings_canvas.yview_scroll(-steps, "units")
+            self._settings_wheel_delta -= steps * 120
+        return "break"
+
+    @staticmethod
+    def _show_text(widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+
+    def refresh(self):
+        mish = self.face.mish
+        if self.section == "Home":
+            with mish.store.lock:
+                count = sum(not task["done"] for task in mish.store.data["tasks"])
+            self.home_status.configure(text=f"{count} pending task{'s' if count != 1 else ''}")
+        elif self.section == "Memory":
+            with mish.store.lock:
+                facts = tuple(mish.store.data["facts"])
+            self._show_text(self.memory, "\n".join(f"\u2022 {fact}" for fact in facts) or "No saved facts.")
+        elif self.section == "Recent":
+            with mish.store.lock:
+                recent = [(entry["role"], entry["content"]) for entry in mish.store.data["chat_history"][-12:]]
+            text = "\n\n".join(f"{'You' if role == 'user' else 'Mish'}: {message}" for role, message in recent)
+            self._show_text(self.recent, text or "No recent conversation.")
+        elif self.section == "Tasks":
+            self.pages["Tasks"].refresh()
+        elif self.section == "Connections":
+            self.pages["Connections"]._run_hub_task()
+
 
 class DevConsole(tk.Toplevel):
     """Plain-Tk developer console: live telemetry, quick triggers and a command line.
@@ -1963,7 +2123,6 @@ class RobotFaceWindow:
         self.eyes = ProfileEyeEngine()
         self.active_bubble = None
         self._bubble_is_timer = False
-        self.cust = None
         self._derive_theme()
 
         root.title("Mish")
@@ -1982,13 +2141,12 @@ class RobotFaceWindow:
         self.btn_gear.place(relx=0.88, rely=0.82, anchor="center", width=20, height=20)
 
         self.menu = tk.Menu(root, tearoff=0)
-        self.menu.add_command(label="ðŸ’¬ Chat Input", command=self.open_chat_dialog)
-        self.menu.add_command(label="ðŸ‘€ Look Screen", command=lambda: self.mish.observe_async(force=True))
-        self.menu.add_command(label="ðŸ“Š Stats", command=lambda: self.show_speech_bubble(self.mish.stats_text()))
-        self.menu.add_command(label="ðŸ“ Tasks", command=self.open_tasks)
-        self.menu.add_command(label="ðŸŽ¨ Customize...", command=self.open_customize)
+        self.menu.add_command(label="Chat", command=self.open_chat_dialog)
+        self.menu.add_command(label="Look at Screen", command=lambda: self.mish.observe_async(force=True))
+        self.menu.add_command(label="Stats", command=lambda: self.show_speech_bubble(self.mish.stats_text()))
+        self.menu.add_command(label="Open Mish Panel", command=self.open_mish_panel)
         self.menu.add_separator()
-        self.menu.add_command(label="âŒ Exit", command=self.root.destroy)
+        self.menu.add_command(label="Exit", command=self.root.destroy)
 
         # physics / drag
         self.vel_x = self.vel_y = 0.0
@@ -2159,13 +2317,9 @@ class RobotFaceWindow:
         self._panel_key = key
         if old is None or old == key:
             return
-        for attr in ("tasks_win", "conn_win", "cust"):
-            w = getattr(self, attr, None)
-            try:
-                if w is not None and w.winfo_exists():
-                    w.after_idle(w.rebuild)
-            except tk.TclError:
-                pass
+        win = getattr(self, "mish_win", None)
+        if win is not None and win.winfo_exists():
+            win.after_idle(win.rebuild)
 
     def draw_squircle_background(self):
         """Rounded-corner background; the corners use the chroma-key colour so the desktop shows through."""
@@ -2187,35 +2341,24 @@ class RobotFaceWindow:
         c.create_line(0, r, 0, h - r, **line)
         c.create_line(w, r, w, h - r, **line)
 
+    def open_mish_panel(self, section=None):
+        win = getattr(self, "mish_win", None)
+        if win is None or not win.winfo_exists():
+            win = self.mish_win = MishPanel(self, section or "Home")
+        else:
+            win.show_section(section)
+        win.deiconify()
+        win.lift()
+        win.focus_set()
+
     def open_tasks(self):
-        win = getattr(self, "tasks_win", None)
-        try:
-            if win is not None and win.winfo_exists():
-                win.lift()
-                return
-        except tk.TclError:
-            pass
-        self.tasks_win = TaskPanel(self)
+        self.open_mish_panel("Tasks")
 
     def open_connections(self):
-        win = getattr(self, "conn_win", None)
-        try:
-            if win is not None and win.winfo_exists():
-                win.lift()
-                return
-        except tk.TclError:
-            pass
-        self.conn_win = ConnectionsPanel(self)
+        self.open_mish_panel("Connections")
 
     def open_customize(self):
-        if self.cust is not None:
-            try:
-                if self.cust.winfo_exists():
-                    self.cust.lift()
-                    return
-            except tk.TclError:
-                pass
-        self.cust = CustomizeStudio(self)
+        self.open_mish_panel("Settings")
 
     def open_dev_console(self):
         win = getattr(self, "dev_win", None)
@@ -2446,10 +2589,9 @@ class RobotFaceWindow:
         self.mish.react_async("dizzy")
 
         def recover():
-            time.sleep(3.0)
             self.is_dizzy = False
             self.ui.put(("expr", "sad", 2.5))                   # the "never again" look
-        threading.Thread(target=recover, daemon=True).start()
+        self.root.after(3000, recover)
 
     def trigger_strike_mode(self):
         self.is_scared = False
@@ -2541,7 +2683,7 @@ class RobotFaceWindow:
                         self.open_connections()
                     elif kind == "connections_result":
                         panel, status, note = item[1:]
-                        if getattr(self, "conn_win", None) is panel and panel.winfo_exists():
+                        if panel.winfo_exists():
                             panel._receive_result(status, note)
                     elif kind == "dev_panel":
                         self.open_dev_console() if item[1] else self.close_dev_console()
@@ -2673,12 +2815,6 @@ def _squircle_points(cx, cy, a, b, n=4.5, steps=200):
     return pts
 
 
-def _fade(img, k: float):
-    if k < 0.99:
-        img.putalpha(img.getchannel("A").point(lambda v: int(v * k)))
-    return img
-
-
 def _mmss(secs: float) -> str:
     s = max(0, int(secs))
     return f"{s // 60:02d}:{s % 60:02d}"
@@ -2742,6 +2878,7 @@ class LayeredMishWindow(RobotFaceWindow):
                         ("<Motion>", self._ev_motion), ("<Map>", lambda e: self._invalidate())):
             root.bind(seq, fn, add="+")
         self.apply_theme()
+        root.bind("<Destroy>", lambda e: self._sf.free() if e.widget is root else None, add="+")
         self._prepare_startup_dock()
         root.after(0, self._start_ui)
         if self.settings.get("dev", 0) == 1:
@@ -2853,7 +2990,9 @@ class LayeredMishWindow(RobotFaceWindow):
         a, b = (x1 - x0) / 2.0 * S * k, (y1 - y0) / 2.0 * S * k
         mask = Image.new("L", (W, H), 0)
         ImageDraw.Draw(mask).polygon(_squircle_points(W / 2.0, H / 2.0, a, b), fill=255)
-        inner = mask.filter(ImageFilter.MinFilter(2 * S + 1))        # eroded by 1 logical px
+        # On this padded convex mask, intersecting the four corner shifts erodes one logical pixel.
+        horizontal = ImageChops.darker(ImageChops.offset(mask, -S, 0), ImageChops.offset(mask, S, 0))
+        inner = ImageChops.darker(ImageChops.offset(horizontal, 0, -S), ImageChops.offset(horizontal, 0, S))
         body = Image.new("RGBA", (W, H), NOTCH_BG + (255,))
         body.putalpha(mask)
         rim = Image.new("RGBA", (W, H), (255, 255, 255, 255))
@@ -3000,7 +3139,7 @@ class LayeredMishWindow(RobotFaceWindow):
 
     # ------------------------------------------------------------------ visual state (cheap; drives the redraw signature)
     def _status(self):
-        m, now = self.mish, time.time()
+        m = self.mish
         if m.strike_mode:
             return "strike", (244, 63, 94)
         if self.is_sleeping:
@@ -3011,12 +3150,13 @@ class LayeredMishWindow(RobotFaceWindow):
             return "thinking", (255, 255, 255)
         if self.is_listening:
             return "listening", (255, 255, 255)
-        if m.focus_paused_rem > 0:
-            return f"paused {_mmss(m.focus_paused_rem)}", (56, 189, 248)
-        if m.in_focus():
-            return f"focus {_mmss(m.focus_until - now)}", (52, 211, 153)
-        if m.in_break():
-            return f"break {_mmss(m.focus_until - now)}", (56, 189, 248)
+        phase, paused, remaining = m._timer_snapshot()
+        if paused > 0:
+            return f"paused {_mmss(paused)}", (56, 189, 248)
+        if phase == "work" and remaining > 0:
+            return f"focus {_mmss(remaining)}", (52, 211, 153)
+        if phase == "break" and remaining > 0:
+            return f"break {_mmss(remaining)}", (56, 189, 248)
         return "idle", (255, 255, 255)
 
     def _in_dock_band(self, wx: float) -> bool:
@@ -3131,16 +3271,22 @@ class LayeredMishWindow(RobotFaceWindow):
         self.draw_cells(st)
 
     def draw_cells(self, st):
-        """`st` is the visual-state dict. Composes + uploads only when its signature changed."""
+        """Present the visual state when its signature changes or the frame is dirty."""
         self._st = st
         key = (self._mode, st["mini"]) if self.docked() else (self._mode, tuple(st.values()))
         if key == self._last_cells and not self._dirty:
             return
-        self._last_cells, self._dirty = key, False
         if self._anim_on:
             return
+        self._dirty = True
         self._compose()
-        self._apply()
+        if self._mode == "handle":
+            l, t, r, _b = self._monitor_rect()
+            presented = self._apply((l + r) // 2 - round(self._g["w"]) // 2, t)
+        else:
+            presented = self._apply()
+        if presented:
+            self._last_cells, self._dirty = key, False
 
     # ------------------------------------------------------------------ layers (each returns a w x h RGBA)
     def _draw_body(self, w, h):
@@ -3312,22 +3458,17 @@ class LayeredMishWindow(RobotFaceWindow):
     def _compose(self, *, shell_scale=_SS):
         g, wt = self._g, self._wt
         w, h = max(1, int(round(g["w"]))), max(1, int(round(g["h"])))
-        out = self._frame_buffer("output", w, h)
-        if wt["body"] > 0.01:                                        # floating: no box at all
-            out.alpha_composite(_fade(self._draw_body(w, h), wt["body"]))
-        sw = 1.0 - wt["body"]
-        if sw > 0.01:
+        # Switch artwork at the weight crossover while the bounds keep interpolating.
+        view = max(wt, key=wt.__getitem__)
+        if view == "body":
+            out = self._draw_body(w, h)
+        else:
             shell, mask = self._shell(w, h, shell_scale)
-            dock = self._frame_buffer("dock", w, h)
-            for name, draw in (("island", self._draw_island), ("handle", self._draw_handle)):
-                if wt[name] > 0.01:
-                    dock.alpha_composite(_fade(draw(w, h), wt[name]))
+            dock = self._draw_island(w, h) if view == "island" else self._draw_handle(w, h)
             dock.putalpha(ImageChops.multiply(dock.getchannel("A"), mask))
-            if sw >= 0.99:
-                out.alpha_composite(shell)
-                out.alpha_composite(dock)
-            else:
-                out.alpha_composite(_fade(Image.alpha_composite(shell, dock), sw))
+            out = self._frame_buffer("output", w, h)
+            out.alpha_composite(shell)
+            out.alpha_composite(dock)
         self._sf.attach(self.root)
         self._sf.upload(out)
         self._frame_ready = True
@@ -3455,7 +3596,8 @@ class LayeredMishWindow(RobotFaceWindow):
             "handle": 1.0 if mode == "handle" else 0.0,}
 
     # ------------------------------------------------------------------ cancellable morph animation
-    def _morph(self, mode: str, seconds: float, done=None, spring: bool = False):
+    def _morph(self, mode: str, seconds: float, done=None, spring: bool = False, *,
+               on_rollback=None, settle_on_failure: bool = False):
         """Animate the layered surface and commit Tk geometry at the end."""
         self.root.update_idletasks()                     # flush queued Tk geometry before moving the surface
         src_mode, src_g, src_wt = self._mode, dict(self._g), dict(self._wt)
@@ -3479,6 +3621,7 @@ class LayeredMishWindow(RobotFaceWindow):
             self._wt = {k: src_wt[k] + (dst_wt[k] - src_wt[k]) * f for k in dst_wt}
             x = int(round(sx + (dst["x"] - sx) * e))
             y = int(round(sy + (dst["y"] - sy) * e))
+            failure = None
             try:
                 if t < 1.0:
                     self._compose(shell_scale=self.MORPH_SS)
@@ -3498,24 +3641,32 @@ class LayeredMishWindow(RobotFaceWindow):
                     if self._apply(x, y) and self._sf.bounds() == expected:
                         break
                 else:
-                    log("morph presentation failed:", mode, expected, self._sf.bounds())
-                    self._mode, self._g, self._wt = src_mode, src_g, src_wt
-                    self._anim_on = False
-                    self._invalidate()
-                    self.root.geometry(f"{round(src_g['w'])}x{round(src_g['h'])}")
-                    self.root.update_idletasks()
-                    if tok == self._anim_tok:
-                        self._compose()
-                        self._apply(sx, sy)
-                    return
-            except tk.TclError:
-                if tok == self._anim_tok:
-                    self._mode, self._g, self._wt = src_mode, src_g, src_wt
-                    self._anim_on = False
-                    self._invalidate()
+                    failure = (expected, self._sf.bounds())
+            except (tk.TclError, OSError) as error:
+                failure = (repr(error),)
+            if tok != self._anim_tok:
                 return
             self._anim_on = False
             self._invalidate()
+            if failure is not None:
+                if settle_on_failure:
+                    log("island dismissal retry failed:", *failure)
+                    self._g = {key: dst[key] for key in src_g}
+                    self._wt = dst_wt
+                else:
+                    log("morph presentation failed:", mode, *failure)
+                    self._mode, self._g, self._wt = src_mode, src_g, src_wt
+                    try:
+                        self.root.geometry(f"{round(src_g['w'])}x{round(src_g['h'])}")
+                        self.root.update_idletasks()
+                        if tok == self._anim_tok:
+                            self._compose()
+                            self._apply(sx, sy)
+                    except (tk.TclError, OSError) as error:
+                        log("morph rollback redraw failed:", mode, repr(error))
+                    if on_rollback and tok == self._anim_tok:
+                        on_rollback()
+                    return
             if done:
                 done()
 
@@ -3670,17 +3821,31 @@ class LayeredMishWindow(RobotFaceWindow):
         self._cancel_island_timer()
         if dismissed and self._bubble_is_timer:
             self._timer_mute_until = time.time() + 300               # a clicked-away countdown stays away for 5 min
+        revision = self._speech_revision
 
         def done():
             self._isl = None
-            self._invalidate()
-        self._morph("handle", 0.36, done=done)
+
+        def retry():
+            if self._speech_revision != revision or self._mode != "island":
+                return
+            self._isl_after = None
+            self._morph("handle", 0.36, done=done, settle_on_failure=True)
+
+        def on_rollback():
+            if self._speech_revision == revision:
+                self._isl_after = self.root.after(150, retry)
+
+        self._morph("handle", 0.36, done=done, on_rollback=on_rollback)
 
     # ------------------------------------------------------------------ physics: never panic near / at the top edge
     def update_physics(self):
         now = time.time()
         dt = max(now - self.last_move_t, 0.001)
         cur_x, cur_y = self._win_xy()
+        if self.mish.strike_mode and now > self.strike_until:
+            self.mish.strike_mode = False
+            self.mish.react_async("strike_end")
         l, t, r, b = self._monitor_rect()
         top_zone = self.docked() or self._anim_on or (self.is_held and cur_y <= t + self.DOCK_ZONE_Y and self._in_dock_band(cur_x))
 
@@ -3715,11 +3880,6 @@ class LayeredMishWindow(RobotFaceWindow):
         else:
             self.is_scared = False
             self.edge_hold_start = 0.0
-        if self.mish.strike_mode and now > self.strike_until:
-            self.mish.strike_mode = False
-            self.mish.react_async("strike_end")
-
-
 
     # ------------------------------------------------------------------ errands / focus punish need the floating body
     def start_errand(self, app: str):
@@ -3862,19 +4022,18 @@ class LayeredMishWindow(RobotFaceWindow):
                 old.destroy()
         except tk.TclError:
             pass
-        d = self.docked()
+        docked = self.docked()
         items = [
-            ("Ask Mish", "Alt+M", self.open_chat_dialog, False),
+            ("Chat", "Alt+M", self.summon, False),
             ("Look at Screen", "", lambda: self.mish.observe_async(force=True), False),
-            ("Active Tasks", "", self.open_tasks, False),
-            ("Connections...", "", self.open_connections, False),
-            ("Pop Out" if d else "Tuck to Top Notch", "", self.pop_out if d else self.tuck_to_top, False),
-            ("Session Stats", "", lambda: self.show_speech_bubble(self.mish.stats_text()), False),
-            ("Customize HUD...", "", self.open_customize, False),
+            ("Pop Out" if docked else "Tuck to Top Notch", "", self.pop_out if docked else self.tuck_to_top, False),
+            ("Stats", "", lambda: self.show_speech_bubble(self.mish.stats_text()), False),
+            None,
+            ("Open Mish Panel", "", self.open_mish_panel, False),
         ]
         if self.settings.get("dev", 0) == 1:
             items.append(("Dev Console", "", self.open_dev_console, False))
-        items += [None, ("Exit Mish", "", self.root.destroy, True)]
+        items += [None, ("Exit", "", self.root.destroy, True)]
         self._ctx = GhostMenu(self.root, items, int(x), int(y), accent=self.eye_col,
                               bounds=self._monitor_rect(), theme=self.theme)
 

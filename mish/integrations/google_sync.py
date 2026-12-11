@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -26,7 +27,8 @@ class GoogleSync:
         self.base_dir = base_dir or user_data_dir()
         self.creds_file = self.base_dir / "credentials.json"
         self.token_file = self.base_dir / "google_token.json"
-        self._auth_lock = threading.Lock()
+        self._auth_lock = threading.Condition()
+        self._token_busy = False
         self._auth_gen = 0
         self.state_file = self.base_dir / "google_synced.json"
         self._state = self._load_state()
@@ -45,26 +47,41 @@ class GoogleSync:
         except Exception as e:
             log("google: state save failed:", repr(e))
 
-    def disconnect(self):
+    @contextmanager
+    def _token_operation(self):
         with self._auth_lock:
+            self._auth_lock.wait_for(lambda: not self._token_busy)
+            self._token_busy = True
+        try:
+            yield
+        finally:
+            with self._auth_lock:
+                self._token_busy = False
+                self._auth_lock.notify_all()
+
+    def disconnect(self):
+        with self._token_operation():
             self._auth_gen += 1
             self.token_file.unlink(missing_ok=True)
 
     def _persist_token(self, creds: Credentials, gen: int) -> bool:
         payload = creds.to_json()
-        with self._auth_lock:
+        with self._token_operation():
             if self._auth_gen != gen:
                 return False
             self.token_file.write_text(payload, encoding="utf-8")
             return True
 
     def _get_creds(self, interactive: bool = False) -> Credentials | None:
-        with self._auth_lock:
-            gen = self._auth_gen
-            try:
+        try:
+            with self._token_operation():
+                gen = self._auth_gen
                 saved = self.token_file.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                saved = None
+        except FileNotFoundError:
+            saved = None
+        except (OSError, UnicodeError) as error:
+            log("google: cannot read saved token:", type(error).__name__)
+            return None
         creds = None
         if saved is not None:
             try:
@@ -72,7 +89,13 @@ class GoogleSync:
             except ImportError as error:
                 log("google: credentials library unavailable:", repr(error))
                 return None
-            creds = Credentials.from_authorized_user_info(json.loads(saved), SCOPES)
+            try:
+                info = json.loads(saved)
+                if not isinstance(info, dict):
+                    raise ValueError("token must be a JSON object")
+                creds = Credentials.from_authorized_user_info(info, SCOPES)
+            except (AttributeError, TypeError, ValueError) as error:
+                log("google: invalid saved token:", type(error).__name__)
         if creds and creds.expired and creds.refresh_token:
             try:
                 from google.auth.transport.requests import Request
@@ -81,12 +104,12 @@ class GoogleSync:
                 if not self._persist_token(creds, gen):
                     return None
             except Exception as e:
-                with self._auth_lock:
+                with self._token_operation():
                     if self._auth_gen != gen:
                         return None
                 log("google: token refresh failed:", repr(e))
                 creds = None
-        with self._auth_lock:
+        with self._token_operation():
             if self._auth_gen != gen:
                 return None
         if not creds or not creds.valid:

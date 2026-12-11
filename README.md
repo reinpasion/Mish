@@ -16,7 +16,7 @@ You’ll need **64-bit Windows 11** and **Python 3.12**. For local chat, **8 GB 
 2. Run both commands.
 
    ```powershell
-   python -m pip install pillow psutil plyer pywin32 apscheduler sqlalchemy icalendar requests google-api-python-client google-auth-oauthlib msal
+   python -m pip install -r requirements.txt
    python -m pip install llama-cpp-python --only-binary=llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
    ```
 
@@ -25,15 +25,21 @@ You’ll need **64-bit Windows 11** and **Python 3.12**. For local chat, **8 GB 
 
 To link an account, right-click Mish and open **Connections**.
 
-## What’s in the folder
+## Project layout
 
 | File or folder | What it does |
 |---|---|
-| `mish.pyw` | Starts Mish |
-| `mish/` | Holds the desktop UI, animations, commands, and local chat code |
-| `mish/integrations/` | Handles Blackboard, Google, and Microsoft connections |
-| `canned_lines.json` | Holds Mish’s built-in lines for everyday reactions |
-| `models/` | Holds your downloaded chat model |
+| `mish.pyw` | Starts the Windows desktop app |
+| `mish/` | Desktop UI, animations, commands, local chat, and storage |
+| `mish/integrations/` | Blackboard, Google, and Microsoft connections and scheduled jobs |
+| [`assets/`](assets/) | Project artwork |
+| `canned_lines.json` | Built-in reactions and fallback replies |
+| [`models/README.md`](models/README.md) | Where to put downloaded GGUF models |
+| [`docs/architecture.md`](docs/architecture.md) | Module responsibilities, startup, and local data locations |
+| [`docs/roadmap.md`](docs/roadmap.md) | Locked milestones and scope from `0.6.1` to `1.0.0` |
+| [`docs/version.md`](docs/version.md) | Version history |
+| `requirements.txt` | Python dependencies (excluding the `llama-cpp-python` CPU wheel) |
+| [`spec/canned-lines.md`](spec/canned-lines.md) | Template format and fallback rules |
 
 ## What to expect
 

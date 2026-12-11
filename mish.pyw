@@ -1,7 +1,6 @@
 """Mish - a cheeky 16-bit desktop companion with a bundled local brain.
 
-Entry point. The code lives in the mish/ package (split from mish.pyw by split_mish.py):
-  config, win_utils, store, brain, eyes, core, ui.
+Entry point for the desktop app in the mish/ package.
 
 The DLL search paths below MUST be registered before anything imports llama_cpp or the win32
 extensions (they are imported by the mish.* modules), otherwise Windows can fail with an

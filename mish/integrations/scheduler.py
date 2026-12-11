@@ -158,26 +158,33 @@ class AutomationHub:
             job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 3600},
         )
 
-        self.sched.add_job(_job_sync_deadlines, "interval", minutes=15, id="sync_deadlines", replace_existing=True)
+        self.sched.add_job(_job_sync_deadlines, "interval", minutes=15, id="sync_deadlines",
+                           next_run_time=datetime.now().astimezone(), replace_existing=True)
         self.sched.add_job(_job_poll_alerts, "interval", minutes=5, id="poll_alerts", replace_existing=True)
         self.sched.add_job(_job_oversleep_failsafe, "interval", minutes=1, id="oversleep_guard", replace_existing=True)
 
+        mail_jobs = set()
         for item in self.cfg.get("scheduled_emails", []):
+            job_id = f"mail:{item['id']}"
             self.sched.add_job(
                 _job_scheduled_email,
                 "cron",
-                id=f"mail:{item['id']}",
+                id=job_id,
                 replace_existing=True,
                 kwargs={"item": item},
                 **item["cron"],
             )
+            mail_jobs.add(job_id)
 
         global _ACTIVE_HUB
         _ACTIVE_HUB = self
         try:
-            self.sched.start()
+            self.sched.start(paused=True)
+            for job in self.sched.get_jobs():
+                if job.id.startswith("mail:") and job.id not in mail_jobs:
+                    self.sched.remove_job(job.id)
+            self.sched.resume()
             self._started = True
-            self.sched.add_job(_job_sync_deadlines, "date", run_date=datetime.now().astimezone())
         except Exception:
             self.shutdown()
             raise
@@ -186,9 +193,12 @@ class AutomationHub:
         global _ACTIVE_HUB
         try:
             if self.sched is not None and self.sched.running:
-                self.sched.shutdown(wait=False)
-                # The scheduler thread has joined. Dispose any SQLite connection opened on its final wake.
-                self.sched.remove_jobstore("default")
+                self.sched.pause()
+                try:
+                    # Finish the current dispatch before stopping its executor.
+                    self.sched.remove_jobstore("default")
+                finally:
+                    self.sched.shutdown(wait=False)
         except Exception:
             pass
         if _ACTIVE_HUB is self:
@@ -274,9 +284,10 @@ class AutomationHub:
             return self.ms.send_email(to_addr, subject, body)
         return self.google.send_email(to_addr, subject, body)
 
-    def _run_scheduled_email(self, item: dict):
+    def _run_scheduled_email(self, item: dict) -> bool:
         ok = self.send_email_now(item.get("provider", "gmail"), item["to"], item["subject"], item["body"])
         log(f"scheduled email '{item.get('id', 'unnamed')}': ok={ok}")
+        return ok
 
     def _check_oversleep_failsafe(self):
         fs = self.cfg.get("oversleep_failsafe", {})
@@ -295,5 +306,7 @@ class AutomationHub:
 
         if now.hour == fs.get("fire_hour") and now.minute == fs.get("fire_minute") and idle >= thresh:
             self._failsafe_fired_date = today
-            self._run_scheduled_email(fs)
-            self.ui.put(("say", "Oversleep failsafe triggered — sent your preset message.", "sad"))
+            sent = self._run_scheduled_email(fs)
+            message = ("Oversleep failsafe triggered — sent your preset message." if sent else
+                       "Oversleep failsafe triggered, but sending your preset message failed.")
+            self.ui.put(("say", message, "sad"))

@@ -9,6 +9,7 @@ import sys
 import ctypes
 import gc
 import json
+import math
 import queue
 import random
 import re
@@ -378,28 +379,29 @@ class Brain:
         if size <= budget:
             return fitted
 
-        def restore_prefix(message, original):
+        def restore_prefix(message, original, limit=budget):
             low, high = 0, len(original)
             best = message["content"]
             while low < high:
                 middle = (low + high + 1) // 2
                 candidate = original[:middle] + ("…" if middle < len(original) else "")
                 message["content"] = candidate
-                if self._prompt_size(fitted) <= budget:
+                if self._prompt_size(fitted) <= limit:
                     low, best = middle, candidate
                 else:
                     high = middle - 1
             message["content"] = best
 
-        request = fitted[-1]
+        system, request = fitted[0], fitted[-1]
         original_request, request["content"] = request["content"], ""
-        if self._prompt_size(fitted) > budget:
-            system = fitted[0]
-            original_system, system["content"] = system["content"], ""
-            if self._prompt_size(fitted) > budget:
-                raise ValueError("Chat template leaves insufficient room for the reply")
-            if system is not request:
-                restore_prefix(system, original_system)
+        original_system, system["content"] = system["content"], ""
+        overhead = self._prompt_size(fitted)
+        if overhead > budget:
+            raise ValueError("Chat template leaves insufficient room for the reply")
+        # Give the actual question space before fitting a long system/context block.
+        restore_prefix(request, original_request, overhead + (budget - overhead) // 2)
+        if system is not request:
+            restore_prefix(system, original_system)
         restore_prefix(request, original_request)
         return fitted
 
@@ -483,6 +485,7 @@ class Mish:
         self.pomo_cycle = None               # (work_min, break_min) when running a Pomodoro loop
         self.pomo_sessions = 0
         self.observe_enabled = True
+        self._nudges_paused = False
         self.strike_mode = False
         self.heavy_mode = False
         self._ram_sample: tuple[float, float] | None = None
@@ -762,9 +765,25 @@ class Mish:
         self._recent_add(chosen)
         return chosen
 
+    _NUDGE_EVENTS = (AMBIENT_EVENTS - {"reminder"}) | {"gaming", "nag"}
+
+    @property
+    def nudges_paused(self) -> bool:
+        with self._mood_lock:
+            return self._nudges_paused
+
+    def toggle_nudges(self) -> bool:
+        with self._mood_lock:
+            self._nudges_paused = not self._nudges_paused
+            return self._nudges_paused
+
+    def _paused_nudge(self, event: str, bypass_cooldown: bool) -> bool:
+        return not bypass_cooldown and event in self._NUDGE_EVENTS and self.nudges_paused
+
     def _ambient_line(self, event: str, window: str = "", extra: str = "",
                       bypass_cooldown: bool = False) -> str:
-        if self._profile_mutes(event) or (self.strike_mode and event not in STRIKE_EVENTS):
+        if (self._paused_nudge(event, bypass_cooldown) or self._profile_mutes(event)
+                or (self.strike_mode and event not in STRIKE_EVENTS)):
             return ""
         if event in AMBIENT_EVENTS:
             if self.heavy_mode or is_fullscreen_foreground():
@@ -780,7 +799,7 @@ class Mish:
         self._last_prompt = f"(template, no LLM) event={event} tier={self._mood_tier()}\n{line}"
         self._last_gen_ms = 0
         with self._mood_lock:
-            if self._profile_mutes(event):
+            if self._paused_nudge(event, bypass_cooldown) or self._profile_mutes(event):
                 return ""
             if line and event in AMBIENT_EVENTS:
                 self._last_ambient_say = time.time()
@@ -1122,7 +1141,7 @@ class Mish:
     def react_async(self, event: str, window: str = "", extra: str = "",
                     bypass_cooldown: bool = False):
         """Run reactions off the UI thread and emit UI updates through the queue."""
-        if self._profile_mutes(event):
+        if self._paused_nudge(event, bypass_cooldown) or self._profile_mutes(event):
             return
 
         def work():
@@ -1136,7 +1155,7 @@ class Mish:
             expr = EVENT_HINTS.get(event)
             if text:
                 with self._mood_lock:
-                    if event not in PROFILES[self.active_profile]["muted"]:
+                    if not self._paused_nudge(event, bypass_cooldown) and not self._profile_mutes(event):
                         self.ui.put_nowait(("say", text, expr))
         threading.Thread(target=work, daemon=True).start()
 
@@ -1563,8 +1582,7 @@ class Mish:
                      f"<<<\n{info['snippet']}\n>>>")
             line = self._generate_owned("file", extra=extra)
             if line:
-                self.store.add_history("user", f"(I dropped a file: {facts})")
-                self.store.add_history("assistant", line)
+                self.store.add_exchange(f"(I dropped a file: {facts})", line)
                 self.say(line, expr=hint)
             else:                                            # brain down or sulking: the checked facts still help
                 self.say(facts[:1].upper() + facts[1:], expr=hint)
@@ -2099,8 +2117,7 @@ class Mish:
                 reply = f"Opening {app}."
             else:
                 reply = f"I don't know where {app} lives. Teach me with !alias {app} <path>"
-        self.store.add_history("user", text)
-        self.store.add_history("assistant", reply)
+        self.store.add_exchange(text, reply)
         self._remember_task_mention(reply, self.store.pending_snapshot(), chat_started, keep_if_absent=True)
         self.say(reply)
 
@@ -2153,7 +2170,7 @@ class Mish:
     def observe_loop(self):
         while not self.stop_event.wait(random.randint(OBSERVE_MIN * 60, OBSERVE_MAX * 60)):
             try:
-                if self.observe_enabled and idle_seconds() < IDLE_PAUSE:
+                if self.observe_enabled and not self.nudges_paused and idle_seconds() < IDLE_PAUSE:
                     self.observe_async()
             except Exception as e:
                 log("observe_loop error:", repr(e))
@@ -2193,9 +2210,10 @@ class Mish:
                     elapsed = now - last_time
                     reset = (not 0 <= elapsed <= 2 * SCHEDULER_TICK or last_idle >= IDLE_PAUSE
                              or (idle < elapsed and last_idle + elapsed - idle >= IDLE_PAUSE))
-                last_poll = (now, idle)
+                paused = self.nudges_paused
+                last_poll = None if paused else (now, idle)
                 self.store.run_daily_decay()
-                if idle < IDLE_PAUSE:
+                if not paused and idle < IDLE_PAUSE:
                     ready = self.store.due_for_nag(now, reset=reset)
                     for task, overdue in ready:
                         if self._profile_mutes("nag"):
@@ -2208,7 +2226,7 @@ class Mish:
                             due = task_due(task)
                             line = f"Upcoming deadline: {task['text']} — due {fmt_due(due.isoformat())}."
                         with self._mood_lock, self.store.lock:
-                            if self._profile_mutes("nag"):
+                            if self._nudges_paused or self._profile_mutes("nag"):
                                 break
                             if not self.store.mark_nagged(task, overdue, now):
                                 continue
@@ -2341,7 +2359,7 @@ class Settings:
             ok = isinstance(v, str) and HEX_RE.match(v) and v.lower() != "#000001"   # #000001 = window chroma key
             return v.lower() if ok else None
         if key == "shape":
-            return v if v in SHAPES else None
+            return v if isinstance(v, str) and v in SHAPES else None
         if key == "mood":
             return bool(v) if isinstance(v, (bool, int)) else None
         if key == "profile":
@@ -2363,8 +2381,9 @@ class Settings:
             return out[:50]
         if key == "opacity":
             try:
-                return round(clamp(float(v), 0.4, 1.0), 2)
-            except (TypeError, ValueError):
+                value = float(v)
+                return round(clamp(value, 0.4, 1.0), 2) if math.isfinite(value) else None
+            except (TypeError, ValueError, OverflowError):
                 return None
         return None
 
