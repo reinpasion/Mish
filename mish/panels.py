@@ -1,11 +1,14 @@
 """Tasks, connections, settings, and the unified Mish panel."""
 from __future__ import annotations
 
+import os
 import threading
 import tkinter as tk
+import webbrowser
 from PIL import Image, ImageTk
 
-from .config import __version__
+from .config import __version__, user_data_dir
+from .llm import MISH_MODEL_URL, install_model
 from .settings import EYE_PRESETS
 from .store import task_due
 from .ui_primitives import _hover_group, _mixhex, create_icon_image, ui_colors
@@ -15,11 +18,12 @@ from .widgets import (
     PillButton,
     RoundSlider,
     RoundedCard,
+    RoundedShell,
     SegmentedControl,
     Swatch,
     ToggleSwitch,
 )
-from .win_utils import fmt_due, log, parse_when
+from .win_utils import clamp, cursor_pos, fmt_due, log, parse_when
 
 
 class _HudPanel(tk.Frame):
@@ -294,6 +298,17 @@ class CustomizeStudio(_HudPanel):
         self.mood_sw = ToggleSwitch(row, bool(s["mood"]), lambda v: self.change(mood=v), th, acc, bg=c["card"])
         self.mood_sw.pack(side="right")
 
+        card = self._card(body, "LOCAL MODEL")
+        self.model_note = tk.Label(card.body, text="", bg=c["card"], fg=c["muted"], font=("Segoe UI", 9),
+                                   anchor="w", justify="left", wraplength=310)
+        self.model_note.pack(fill="x", pady=(4, 6))
+        mrow = tk.Frame(card.body, bg=c["card"])
+        mrow.pack(fill="x")
+        PillButton(mrow, "Choose .gguf...", self._pick_model_file, th, acc, kind="primary", height=26, px=8, bg=c["card"]).pack(side="left")
+        PillButton(mrow, "Open Folder", self._open_models_dir, th, acc, height=26, px=8, bg=c["card"]).pack(side="left", padx=(6, 0))
+        PillButton(mrow, "Get MishV6", lambda: webbrowser.open(MISH_MODEL_URL), th, acc, height=26, px=8, bg=c["card"]).pack(side="right")
+        self._refresh_model_note()
+
         foot = tk.Frame(body, bg=c["bg"])
         foot.pack(fill="x", padx=14, pady=(6, self.BOTTOM_PAD))
         PillButton(foot, "Reset", self._reset, th, acc, height=28, bg=c["bg"]).pack(side="left")
@@ -322,6 +337,53 @@ class CustomizeStudio(_HudPanel):
     def _slide(self, v):
         self.s.data["opacity"] = round(v / 100.0, 2)       # saved on mouse release, not on every pixel
         self.face.apply_theme()
+
+    def _refresh_model_note(self, override: tuple[str, str] | None = None):
+        if override is not None:
+            self.model_note.configure(text=override[0], fg=self.c[override[1]])
+            return
+        brain = self.face.mish.brain
+        state = brain.model_state()
+        if state == "loaded":
+            self.model_note.configure(text=f"Loaded: {brain.model_name}", fg=self.c["green"])
+        elif state == "unloaded":
+            path = brain.available_model_path()
+            name = path.name if path else "local .gguf"
+            self.model_note.configure(text=f"Ready on demand: {name}", fg=self.c["text"])
+        elif state in ("load_failed", "no_runtime") and brain.last_error:
+            self.model_note.configure(text=brain.last_error, fg=self.c["rose"])
+        else:
+            self.model_note.configure(
+                text="Zero-LLM mode (no .gguf in models/). Focus, tasks & commands still work.", fg=self.c["amber"])
+
+    def _open_models_dir(self):
+        models_dir = user_data_dir() / "models"
+        try:
+            models_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(models_dir))
+        except OSError as error:
+            log("settings: open models dir failed:", repr(error))
+            self._refresh_model_note(("Could not open models folder.", "rose"))
+
+    def _pick_model_file(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.winfo_toplevel(), title="Select a .gguf model",
+                                          filetypes=[("GGUF models", "*.gguf"), ("All files", "*.*")])
+        if not path:
+            return
+        self._refresh_model_note(("Copying model into models/...", "accent"))
+        mish, out = self.face.mish, self.face.ui
+
+        def work():
+            ok, msg = install_model(path)
+            if ok:
+                mish.brain.reset_retry()
+            out.put(("model_install_result", self, ok, msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _receive_model_result(self, ok: bool, msg: str):
+        self._refresh_model_note((msg, "green" if ok else "rose"))
 
     def _sync(self):
         try:
@@ -378,7 +440,7 @@ class ConnectionsPanel(_HudPanel):
                                    font=("Segoe UI", 8), anchor="w")
         self.status_bar.pack(fill="x", padx=16, pady=(0, 8))
 
-        _card, self.bb_badge, row = self._conn_card(body, "BLACKBOARD ICAL FEED")
+        _card, self.bb_badge, row = self._conn_card(body, "LMS / ICAL FEED (BLACKBOARD, CANVAS...)")
         PillButton(row, "Save & Sync", self._save_bb, th, acc, kind="primary", height=28, px=8.5).pack(side="right", padx=(8, 0))
         well, self.bb_entry = self._input_well(row, ("Consolas", 8))
         well.pack(side="left", fill="x", expand=True)
@@ -452,13 +514,13 @@ class ConnectionsPanel(_HudPanel):
     def _save_bb(self):
         url = self.bb_entry.get().strip()
         if not url:
-            self._note("Paste your Blackboard .ics link first.", self.c["rose"])
+            self._note("Paste an .ics calendar feed link first.", self.c["rose"])
             return
 
         def action(hub):
             hub.set_blackboard_url(url)
             hub.sync_now_async(announce_empty=True)
-            return "Saved Blackboard URL. Syncing...", "green"
+            return "Saved iCal feed URL. Syncing...", "green"
 
         self._run_hub_task(action)
 
@@ -507,19 +569,28 @@ class ConnectionsPanel(_HudPanel):
             c, st = self.c, self._status
             if st is None:
                 return
-            if st["bb_connected"]:
-                self.bb_badge.configure(text=f"\u25cf LINKED ({st['bb_count']})", fg=c["green"])
+            if st.get("bb_error"):
+                self.bb_badge.configure(text="\u25cf  SYNC ERROR", fg=c["rose"])
+            elif st["bb_connected"]:
+                self.bb_badge.configure(text=f"\u25cf  LINKED ({st['bb_count']})", fg=c["green"])
             else:
                 self.bb_badge.configure(text="\u25cb NOT SET", fg=c["muted"])
-            if st["google_connected"]:
-                self.g_badge.configure(text="\u25cf SIGN-IN SAVED", fg=c["green"])
+            if st.get("google_error"):
+                self.g_badge.configure(text="\u25cf  SYNC ERROR", fg=c["rose"])
+                self._btn_state(self.g_btn, "Disconnect" if st["google_connected"] else "Connect",
+                                "danger" if st["google_connected"] else "primary")
+            elif st["google_connected"]:
+                self.g_badge.configure(text="\u25cf  SIGN-IN SAVED", fg=c["green"])
                 self._btn_state(self.g_btn, "Disconnect", "danger")
             elif st["google_has_creds"]:
-                self.g_badge.configure(text="\u25cf READY TO SIGN IN", fg=c["amber"])
+                self.g_badge.configure(text="\u25cf  READY TO SIGN IN", fg=c["amber"])
                 self._btn_state(self.g_btn, "Connect", "primary")
             else:
                 self.g_badge.configure(text="\u25cb NO CREDENTIALS.JSON", fg=c["muted"])
                 self._btn_state(self.g_btn, "Connect", "secondary")
+            errors = [err for err in (st.get("bb_error"), st.get("google_error")) if err]
+            if errors:
+                self._note(" ".join(errors), c["rose"])
         except tk.TclError:
             pass
 
@@ -537,6 +608,7 @@ class ConnectionsPanel(_HudPanel):
 class MishPanel(tk.Toplevel):
     """One window for the sidebar sections and the existing Mish controls."""
     SECTIONS = ("Home", "Memory", "Recent", "Tasks", "Connections", "Settings")
+    W, H = 720, 600
 
     def __init__(self, face, section="Home"):
         super().__init__(face.root)
@@ -546,19 +618,47 @@ class MishPanel(tk.Toplevel):
         self._status_job = None
         self._status_text = ""
         self._settings_wheel_delta = 0
+        self._drag = None
         self.withdraw()
+        self.overrideredirect(True)
+        self.attributes("-alpha", 0.97)
         self.title("Mish Panel")
-        self.geometry("720x600")
-        self.minsize(590, 420)
+        l, t, r, b = face._monitor_rect()
+        x = int(clamp((l + r - self.W) // 2, l + 10, max(l + 10, r - self.W - 10)))
+        y = int(clamp((t + b - self.H) // 2, t + 10, max(t + 10, b - self.H - 10)))
+        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
         self.bind("<Escape>", lambda _event: self.destroy())
         self.bind("<MouseWheel>", self._scroll_settings)
 
-        self.sidebar = tk.Frame(self, width=128)
+        self.shell = RoundedShell(self, face.theme, radius=14, inset=3)
+        self.shell.pack(fill="both", expand=True)
+        root_body = self.shell.body
+
+        self.topbar = tk.Frame(root_body, cursor="fleur")
+        self.topbar.pack(fill="x", padx=12, pady=(8, 6))
+        self.topbar_title = tk.Label(self.topbar, text="MISH PANEL", font=("Consolas", 8, "bold"), cursor="fleur")
+        self.topbar_title.pack(side="left")
+        self.close_btn = tk.Label(self.topbar, text="\u00d7", font=("Segoe UI", 12), cursor="hand2", padx=4)
+        self.close_btn.pack(side="right")
+        self.close_btn.bind("<Button-1>", lambda _e: self.destroy())
+        self.close_btn.bind("<Enter>", lambda _e: self.close_btn.configure(fg=self.c["text_hi"]))
+        self.close_btn.bind("<Leave>", lambda _e: self.close_btn.configure(fg=self.c["muted"]))
+        for handle in (self.topbar, self.topbar_title):
+            handle.bind("<ButtonPress-1>", self._drag_start)
+            handle.bind("<B1-Motion>", self._drag_move)
+            handle.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_drag", None))
+        self.topbar_div = tk.Frame(root_body, height=1)
+        self.topbar_div.pack(fill="x")
+
+        self.main_body = tk.Frame(root_body)
+        self.main_body.pack(fill="both", expand=True)
+
+        self.sidebar = tk.Frame(self.main_body, width=128)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
-        self.divider = tk.Frame(self, width=1)
+        self.divider = tk.Frame(self.main_body, width=1)
         self.divider.pack(side="left", fill="y")
-        self.content = tk.Frame(self)
+        self.content = tk.Frame(self.main_body)
         self.content.pack(side="left", fill="both", expand=True)
 
         self.footer = tk.Frame(self.sidebar)
@@ -583,10 +683,26 @@ class MishPanel(tk.Toplevel):
         self.rebuild()
         self._tick_status()
         self.deiconify()
+        self.update_idletasks()
+
+    def _drag_start(self, e):
+        px, py = cursor_pos() or (e.x_root, e.y_root)
+        self._drag = (px - self.winfo_x(), py - self.winfo_y())
+
+    def _drag_move(self, e):
+        if not self._drag:
+            return
+        px, py = cursor_pos() or (e.x_root, e.y_root)
+        self.geometry(f"{self.W}x{self.H}+{px - self._drag[0]}+{py - self._drag[1]}")
 
     def rebuild(self):
         self.c = ui_colors(self.face.theme, self.face.eye_col)
-        self.configure(bg=self.c["bg"])
+        self.shell.retheme(self.face.theme)
+        self.topbar.configure(bg=self.c["bg"])
+        self.topbar_title.configure(bg=self.c["bg"], fg=self.c["accent"])
+        self.close_btn.configure(bg=self.c["bg"], fg=self.c["muted"])
+        self.topbar_div.configure(bg=self.c["line"])
+        self.main_body.configure(bg=self.c["bg"])
         self.sidebar.configure(bg=self.c["card"])
         self.divider.configure(bg=self.c["line"])
         self.content.configure(bg=self.c["bg"])
@@ -614,7 +730,9 @@ class MishPanel(tk.Toplevel):
         brain = mish.brain
         with mish._mood_lock:
             profile = mish.active_profile
-        model = "loaded" if brain.model_name else "unloaded"
+        state = brain.model_state()
+        model = "loaded" if state == "loaded" else ("no model" if state == "no_model" else
+                                                    "error" if state in ("load_failed", "no_runtime") else "unloaded")
         load = "heavy" if mish.heavy_mode else "normal"
         text = (f"Mish v{__version__}\nProfile: {profile}\nBrain: {brain.want}\n"
                 f"Context: {brain.context_window}\nModel: {model}\nLoad: {load}")
@@ -671,6 +789,7 @@ class MishPanel(tk.Toplevel):
                                         anchor="w", font=("Segoe UI", 11))
             self.home_status.pack(fill="x", pady=(0, 10))
             for text, action in (("Chat", self.face.summon),
+                                 ("Scratchpad", self.face.toggle_scratchpad),
                                  ("Stats", lambda: self.face.show_speech_bubble(self.face.mish.stats_text()))):
                 self._button(page, text, action).pack(anchor="w", pady=(0, 6))
             return page

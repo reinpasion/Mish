@@ -44,8 +44,10 @@ def test_status_reflects_local_feed_and_oauth_files(hub):
         "bb_url": "",
         "bb_connected": False,
         "bb_count": 0,
+        "bb_error": "",
         "google_has_creds": False,
         "google_connected": False,
+        "google_error": "",
     }
     url = "https://calendar.example.invalid/feed.ics"
     hub.set_blackboard_url(url)
@@ -59,8 +61,10 @@ def test_status_reflects_local_feed_and_oauth_files(hub):
         "bb_url": url,
         "bb_connected": True,
         "bb_count": 0,
+        "bb_error": "",
         "google_has_creds": True,
         "google_connected": True,
+        "google_error": "",
     }
 
 

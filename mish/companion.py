@@ -129,7 +129,27 @@ class Mish(CannedReplies, CommandRouting, CompanionInference):
         self._last_prompt: str = "(none yet)"
         self._last_gen_ms: int = 0
         self._live_friendly: str = "(none yet)"     # last window name seen by watcher_loop
+        self._scratchpad_lock = threading.Lock()
+        self._scratchpad: str = ""
         self._scrub_history()
+
+    def get_scratchpad(self) -> str:
+        with self._scratchpad_lock:
+            return self._scratchpad
+
+    def set_scratchpad(self, text: str):
+        with self._scratchpad_lock:
+            self._scratchpad = text
+
+    def append_scratchpad(self, text: str) -> str:
+        line = text.strip()
+        if not line:
+            return self.get_scratchpad()
+        with self._scratchpad_lock:
+            self._scratchpad = f"{self._scratchpad}\n{line}" if self._scratchpad else line
+            updated = self._scratchpad
+        self.ui.put(("scratchpad_sync",))
+        return updated
 
     @property
     def hub(self):

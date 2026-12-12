@@ -38,8 +38,14 @@ class AutomationHub:
         if not self.cfg_path.exists():
             self.cfg_path.write_text(json.dumps(default, indent=2), encoding="utf-8")
             return default
-        saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
-        return {key: saved[key] for key in default if key in saved}
+        try:
+            saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                raise ValueError("integrations config must be a JSON object")
+            return {**default, **{key: saved[key] for key in default if key in saved}}
+        except (OSError, ValueError, TypeError) as error:
+            log("hub: invalid integrations.json, using defaults:", repr(error))
+            return default
 
     def save_config(self):
         self.cfg_path.write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
@@ -68,8 +74,10 @@ class AutomationHub:
             "bb_url": self.bb.ics_url,
             "bb_connected": bool(self.bb.ics_url),
             "bb_count": len(self.bb._seen),
+            "bb_error": self.bb.last_error,
             "google_has_creds": self.google.creds_file.exists(),
             "google_connected": google_connected,
+            "google_error": self.google.last_error,
         }
 
     def install_google_creds(self, src_path: str) -> tuple[bool, str]:
@@ -157,7 +165,11 @@ class AutomationHub:
                 preview = ", ".join(added[:2]) + (f" (+{len(added) - 2} more)" if len(added) > 2 else "")
                 self.ui.put(("say", f"Synced {len(added)} new deadline(s): {preview}", "happy"))
             elif announce_empty:
-                self.ui.put(("say", "All Blackboard & Google deadlines are up to date.", "neutral"))
+                errors = [err for err in (self.bb.last_error, self.google.last_error) if err]
+                if errors:
+                    self.ui.put(("say", f"Sync issue: {' '.join(errors)}", "sad"))
+                else:
+                    self.ui.put(("say", "All Blackboard & Google deadlines are up to date.", "neutral"))
         threading.Thread(target=work, daemon=True).start()
 
     def connect_google_async(self):

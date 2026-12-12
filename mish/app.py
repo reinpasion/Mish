@@ -126,16 +126,20 @@ def _run_app():
     mish = Mish(ui_queue)
     hotkey = _HotkeyListener(ui_queue)
     icon = None
+    quitting = threading.Event()
 
-
-    def quit_app(icon=None, _item=None):
+    def quit_app(tray_icon=None, _item=None):
+        if quitting.is_set():
+            return
+        quitting.set()
         hotkey.stop()
-        mish.shutdown()
-        if icon is not None:
+        target_icon = tray_icon if tray_icon is not None else icon
+        if target_icon is not None:
             try:
-                icon.stop()
+                target_icon.stop()
             except Exception:
                 pass
+        mish.shutdown()
         ui_queue.put(("quit",))
 
     try:

@@ -36,7 +36,7 @@ REACTION_COOLDOWN = 45           # seconds between window-switch reactions
 
 AMBIENT_MIN_GAP = 90             # minimum seconds between any unsolicited popups
 BRAIN_IDLE_UNLOAD_S = 15 * 60    # release the auto-mode GGUF after 15m idle
-__version__ = "0.8.0"
+__version__ = "0.9.1"
 DEFAULT_SETTINGS = {"dev": 0, "brain_mode": "auto", "brain_context": "main",
                     "profile": "neutral", "profile_auto": 1}
 HOTKEY_MOD = 0x0001 | 0x4000     # MOD_ALT | MOD_NOREPEAT
@@ -198,6 +198,7 @@ HELP_TEXT = """Commands:
   add <task> [in 30m | at 6pm]
   tasks | done <n> | delete <n>
   remember <fact> | facts | forget <n>
+  note [text|clip] (session scratchpad, clears on exit)
   focus [min] | pomodoro [work] [break] | pause/resume/stop focus | stats
   !open <app> | !apps | !alias <name> <path>
   !read <file> (or drop a file on me)

@@ -36,10 +36,11 @@ _STOP_WORDS = frozenset("""
 
 
 _SOURCES = {
-    "bb": "Blackboard", "blackboard": "Blackboard", "gcal": "Google Calendar",
-    "google calendar": "Google Calendar", "outlook": "Outlook", "todo": "Microsoft To Do",
-    "to do": "Microsoft To Do", "microsoft to do": "Microsoft To Do",
+    "bb": "Blackboard", "blackboard": "Blackboard", "canvas": "Canvas", "lms": "LMS",
+    "gcal": "Google Calendar", "google calendar": "Google Calendar", "outlook": "Outlook",
+    "todo": "Microsoft To Do", "to do": "Microsoft To Do", "microsoft to do": "Microsoft To Do",
 }
+_LMS_SOURCES = frozenset({"Blackboard", "Canvas", "LMS"})
 
 
 def _keywords(text: str) -> set[str]:
@@ -77,7 +78,7 @@ def task_source(task: dict) -> str:
     text = task["text"].lstrip()
     prefix = text[1:text.index("]")] if text.startswith("[") and "]" in text else ""
     tagged_source = _SOURCES.get(prefix.strip().casefold(), "")
-    if tagged_source == "Blackboard":
+    if tagged_source in _LMS_SOURCES:
         return tagged_source
     return _SOURCES.get(source.casefold(), source) if source else tagged_source
 
@@ -95,7 +96,7 @@ def _task_order(task: dict) -> tuple[bool, float, int]:
         due = datetime.fromisoformat(task.get("due")).timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
         due = float("inf")
-    return task_source(task) != "Blackboard", due, task.get("id", 0)
+    return task_source(task) not in _LMS_SOURCES, due, task.get("id", 0)
 
 
 def _deadline_timestamp(value: str | None) -> float | None:

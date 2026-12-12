@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from .config import (
     PERSONA,
     PROFILES,
     RULES,
+    user_data_dir,
 )
 from .local_io import log
 from .store import task_due
@@ -38,6 +40,35 @@ def _brain_mode(value: object) -> str | None:
     return value if value in ("auto", "on", "off") else None
 
 
+MISH_MODEL_URL = "https://huggingface.co/reiHien/MishV6"
+
+
+def install_model(src_path: str | Path, dest_dir: Path | None = None) -> tuple[bool, str]:
+    """Validate and atomically copy a user-selected .gguf file into the models folder."""
+    src = Path(src_path)
+    if src.suffix.lower() != ".gguf":
+        return False, "Please choose a .gguf model file."
+    try:
+        if not src.is_file() or src.stat().st_size <= 0:
+            return False, "Selected .gguf file is missing or empty."
+        models_dir = Path(dest_dir) if dest_dir is not None else (user_data_dir() / "models")
+        models_dir.mkdir(parents=True, exist_ok=True)
+        dst = models_dir / src.name
+        if src.resolve() == dst.resolve():
+            return True, f"Using {dst.name}."
+        tmp = dst.with_suffix(".gguf.tmp")
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return True, f"Installed {dst.name}."
+    except OSError as error:
+        log("brain: model install failed:", repr(error))
+        return False, f"Could not install model: {error}"
+
+
 def _pick_model() -> Path | None:
     """Prefer the largest GGUF so an existing installation keeps its former primary model."""
     folders = [DATA_DIR / "models"]
@@ -47,7 +78,11 @@ def _pick_model() -> Path | None:
     candidates = []
     seen = set()
     for folder in dict.fromkeys(folders):
-        for path in folder.glob(MODEL_GLOB):
+        try:
+            paths = list(folder.glob(MODEL_GLOB))
+        except OSError:
+            continue
+        for path in paths:
             name = path.name.casefold()
             if name in seen:
                 continue
@@ -116,6 +151,8 @@ class Brain:
         self._loaded_context = None
         self.llm = None
         self.model_name = ""
+        self.last_error = ""
+        self._model_state = "unloaded"
         self.last_used = time.monotonic()
         self._retry_at = 0.0
         self._heavy = False
@@ -164,9 +201,26 @@ class Brain:
     def context_window(self) -> int:
         return min(self._preferred_context, BRAIN_CTX_LITE) if self._heavy else self._preferred_context
 
+    def available_model_path(self) -> Path | None:
+        return _pick_model()
+
+    def model_state(self) -> str:
+        if self.available:
+            return "loaded"
+        if self._model_state in ("no_runtime", "load_failed"):
+            return self._model_state
+        return "unloaded" if _pick_model() is not None else "no_model"
+
+    def reset_retry(self):
+        with self._state:
+            self._retry_at = 0.0
+            self.last_error = ""
+            if not self.available:
+                self._model_state = "unloaded"
+
     def status_text(self) -> str:
         model = self.model_name
-        state = f"loaded ({model})" if model else "unloaded"
+        state = f"loaded ({model})" if model else self.model_state().replace("_", " ")
         if self._heavy:
             state += ", heavy"
         return f"Brain: {self.want} | {self.context_window} tokens | {state}"
@@ -198,6 +252,8 @@ class Brain:
         try:
             path = _pick_model()
             if path is None:
+                self._model_state = "no_model"
+                self.last_error = "No .gguf model found in models/."
                 log("brain: no .gguf found")
             else:
                 from llama_cpp import Llama
@@ -210,12 +266,19 @@ class Brain:
                                  n_threads=threads, n_gpu_layers=0, embedding=False, verbose=False)
                 self._loaded_context = context_window
                 self.model_name = path.name
+                self._model_state = "loaded"
+                self.last_error = ""
                 self.last_used = time.monotonic()
                 log("brain: loaded", path.name, f"context={context_window}")
                 return
         except ImportError as error:
+            self._model_state = "no_runtime"
+            self.last_error = "llama-cpp-python is not installed."
             log("brain: llama_cpp is not available:", repr(error))
         except Exception as error:
+            self._model_state = "load_failed"
+            name = path.name if "path" in locals() and path is not None else "model"
+            self.last_error = f"Could not load {name} (invalid or unsupported GGUF)."
             log("brain: load failed:", repr(error))
         self._retry_at = time.monotonic() + 45
 

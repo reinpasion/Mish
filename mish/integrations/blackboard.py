@@ -26,6 +26,7 @@ class BlackboardSync:
         self.ics_url = ics_url.strip()
         self.state_path = state_path or (user_data_dir() / "bb_synced.json")
         self._seen: dict[str, dict] = self._load_state()
+        self.last_error = ""
 
     def _load_state(self) -> dict[str, dict]:
         try:
@@ -43,6 +44,7 @@ class BlackboardSync:
 
     def sync(self, store, days_ahead: int = 60) -> list[str]:
         if not self.ics_url:
+            self.last_error = ""
             return []
         try:
             import icalendar
@@ -56,8 +58,16 @@ class BlackboardSync:
             resp.raise_for_status()
             cal = icalendar.Calendar.from_ical(resp.content)
         except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status:
+                self.last_error = f"Blackboard feed HTTP {status}."
+            elif isinstance(e, ValueError):
+                self.last_error = "Invalid Blackboard .ics feed."
+            else:
+                self.last_error = "Could not reach Blackboard feed."
             log("bb: fetch/parse failed:", repr(e))
             return []
+        self.last_error = ""
 
         now = datetime.now()
         win_start = now - timedelta(hours=12)
@@ -75,7 +85,11 @@ class BlackboardSync:
                 continue
 
             due_iso = due_dt.isoformat(timespec="seconds")
-            title = f"[BB] {summary}"
+            url_low = self.ics_url.lower()
+            tag = "Canvas" if ("canvas" in url_low or "instructure" in url_low) else (
+                "BB" if "blackboard" in url_low else "LMS"
+            )
+            title = f"[{tag}] {summary}"
             prev = self._seen.get(uid)
             if prev:
                 task_obj = pending_by_id.get(prev.get("task_id"))

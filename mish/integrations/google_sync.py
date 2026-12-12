@@ -29,6 +29,7 @@ class GoogleSync:
         self._auth_gen = 0
         self.state_file = self.base_dir / "google_synced.json"
         self._state = self._load_state()
+        self.last_error = ""
 
     def _load_state(self) -> dict:
         try:
@@ -60,6 +61,7 @@ class GoogleSync:
         with self._token_operation():
             self._auth_gen += 1
             self.token_file.unlink(missing_ok=True)
+            self.last_error = ""
 
     def _persist_token(self, creds: Credentials, gen: int) -> bool:
         payload = creds.to_json()
@@ -92,6 +94,7 @@ class GoogleSync:
                     raise ValueError("token must be a JSON object")
                 creds = Credentials.from_authorized_user_info(info, SCOPES)
             except (AttributeError, TypeError, ValueError) as error:
+                self.last_error = "Saved Google token is invalid — reconnect."
                 log("google: invalid saved token:", type(error).__name__)
         if creds and creds.expired and creds.refresh_token:
             try:
@@ -100,10 +103,12 @@ class GoogleSync:
                 creds.refresh(Request())
                 if not self._persist_token(creds, gen):
                     return None
+                self.last_error = ""
             except Exception as e:
                 with self._token_operation():
                     if self._auth_gen != gen:
                         return None
+                self.last_error = "Google sign-in expired — reconnect."
                 log("google: token refresh failed:", repr(e))
                 creds = None
         with self._token_operation():
@@ -148,8 +153,10 @@ class GoogleSync:
                 maxResults=100,
             ).execute()
         except Exception as e:
+            self.last_error = "Could not sync Google Calendar."
             log("google: calendar fetch failed:", repr(e))
             return []
+        self.last_error = ""
 
         added: list[str] = []
         seen = self._state.setdefault("events", {})
@@ -235,5 +242,7 @@ class GoogleSync:
                 seen.append(mid)
             self._state["notified_msgs"] = seen[-200:]
             self._save_state()
+            self.last_error = ""
         except Exception as e:
+            self.last_error = "Could not check Gmail alerts."
             log("google: gmail poll failed:", repr(e))

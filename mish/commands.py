@@ -273,10 +273,27 @@ class CommandRouting:
             return self.facts_text()
         if low in ("stats", "today"):
             return self.stats_text()
-        for handler in (self._cmd_hub, self._cmd_facts, self._cmd_focus, self._cmd_tasks):
+        for handler in (self._cmd_note, self._cmd_hub, self._cmd_facts, self._cmd_focus, self._cmd_tasks):
             reply = handler(text, low)
             if reply is not None:
                 return reply
+        return None
+
+    def _cmd_note(self, text: str, low: str) -> str | None:
+        if low in ("note", "notes", "scratchpad"):
+            self.ui.put(("scratchpad",))
+            return ""
+        if low in ("note clip", "note clipboard"):
+            clip = self.get_clipboard_text(2000)
+            if not clip:
+                return "Nothing readable in your clipboard right now."
+            self.append_scratchpad(clip)
+            return "Added clipboard to scratchpad."
+        if low.startswith("note "):
+            body = text[5:].strip()
+            if body:
+                self.append_scratchpad(body)
+                return "Noted in scratchpad (clears on exit)."
         return None
 
     _HUB_QUERIES = {
@@ -784,7 +801,14 @@ class CommandRouting:
         chat_started = time.monotonic()
         reply = self._generate_owned("chat", user_text=text)
         if not reply:
-            self.say("Brain unavailable. Check for a .gguf in models/ and see Mish.log.", expr="sad")
+            state = self.brain.model_state() if hasattr(self.brain, "model_state") else ""
+            if state == "no_model":
+                msg = "No local model installed yet. Open Mish Panel -> Settings to pick a .gguf (focus, tasks & commands still work)."
+            elif getattr(self.brain, "last_error", ""):
+                msg = f"Brain unavailable: {self.brain.last_error}"
+            else:
+                msg = "Brain unavailable. Check for a .gguf in models/ and see Mish.log."
+            self.say(msg, expr="sad")
             return
 
         if _OPEN_MARKER.search(reply):

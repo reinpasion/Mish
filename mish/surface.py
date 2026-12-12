@@ -18,6 +18,7 @@ from .eyes import (
     speech_duration_ms,
 )
 from .panels import MishPanel
+from .scratchpad import ScratchpadWindow
 from .sprites import SpriteRenderer
 from .surface_motion import SurfaceMotion
 from .theme import GhostMenu
@@ -246,6 +247,9 @@ class LayeredMishWindow(SpriteRenderer, SurfaceMotion):
         win = getattr(self, "mish_win", None)
         if win is not None and win.winfo_exists():
             win.after_idle(win.rebuild)
+        pad = getattr(self, "scratchpad_win", None)
+        if pad is not None and pad.winfo_exists():
+            pad.after_idle(pad.rebuild)
 
     def open_mish_panel(self, section=None):
         win = getattr(self, "mish_win", None)
@@ -265,6 +269,21 @@ class LayeredMishWindow(SpriteRenderer, SurfaceMotion):
 
     def open_customize(self):
         self.open_mish_panel("Settings")
+
+    def toggle_scratchpad(self):
+        win = getattr(self, "scratchpad_win", None)
+        if win is not None and win.winfo_exists():
+            if win.state() == "withdrawn":
+                win.show()
+            else:
+                win.hide()
+            return
+        self.scratchpad_win = ScratchpadWindow(self)
+
+    def sync_scratchpad(self):
+        win = getattr(self, "scratchpad_win", None)
+        if win is not None and win.winfo_exists():
+            win.sync_from_mish()
 
     def open_dev_console(self):
         win = getattr(self, "dev_win", None)
@@ -403,10 +422,18 @@ class LayeredMishWindow(SpriteRenderer, SurfaceMotion):
                         panel, status, note = item[1:]
                         if panel.winfo_exists():
                             panel._receive_result(status, note)
+                    elif kind == "model_install_result":
+                        panel, ok, msg = item[1:]
+                        if panel.winfo_exists():
+                            panel._receive_model_result(ok, msg)
                     elif kind == "dev_panel":
                         self.open_dev_console() if item[1] else self.close_dev_console()
                     elif kind == "dev_out":
                         self.dev_out(item[1])
+                    elif kind == "scratchpad":
+                        self.toggle_scratchpad()
+                    elif kind == "scratchpad_sync":
+                        self.sync_scratchpad()
                 except Exception as e:
                     log("ui event failed:", kind, repr(e))
         except queue.Empty:
@@ -549,6 +576,7 @@ class LayeredMishWindow(SpriteRenderer, SurfaceMotion):
         docked = self.docked()
         items = [
             ("Chat", "Alt+M", self.summon, False),
+            ("Scratchpad", "", self.toggle_scratchpad, False),
             ("Pop Out" if docked else "Tuck to Top Notch", "", self.pop_out if docked else self.tuck_to_top, False),
             ("Stats", "", lambda: self.show_speech_bubble(self.mish.stats_text()), False),
             None,

@@ -22,7 +22,7 @@ def isolated_data_dir(tmp_path, monkeypatch):
 
     for module in (config, canned, commands, companion, llm, local_io):
         monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-    for module in (config, blackboard, google_sync, scheduler):
+    for module in (config, llm, blackboard, google_sync, scheduler):
         monkeypatch.setattr(module, "user_data_dir", data_dir)
 
     for name in ("tkinter", "_tkinter", "llama_cpp"):
