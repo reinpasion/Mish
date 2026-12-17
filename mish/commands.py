@@ -273,11 +273,34 @@ class CommandRouting:
             return self.facts_text()
         if low in ("stats", "today"):
             return self.stats_text()
-        for handler in (self._cmd_note, self._cmd_hub, self._cmd_facts, self._cmd_focus, self._cmd_tasks):
+        for handler in (self._cmd_note, self._cmd_reminders, self._cmd_hub, self._cmd_facts, self._cmd_focus, self._cmd_tasks):
             reply = handler(text, low)
             if reply is not None:
                 return reply
         return None
+
+    def _cmd_reminders(self, text: str, low: str) -> str | None:
+        if low in ("reminders", "list reminders"):
+            items = self.store.reminders()
+            if not items:
+                return "No active reminders."
+            return "Reminders:\n" + "\n".join(
+                f"{i}. {r['text']} — {fmt_due(r['at'])}" for i, r in enumerate(items, 1)
+            )
+        m = re.match(r"(?:cancel|delete|del|remove)\s+reminder\s+(.+)", text, re.I)
+        if m:
+            removed = self.store.delete_reminder(m.group(1))
+            return f"Cancelled reminder: {removed['text']}" if removed else f"Couldn't find reminder '{m.group(1).strip()}'."
+        m = re.match(r"remind(?:\s+me)?\s+(.+)", text, re.I)
+        if not m:
+            return None
+        raw_body = m.group(1).strip()
+        body, when = parse_when(raw_body)
+        if when is None:
+            return "Tell me when, e.g. 'remind me in 20m check the rice' or 'remind me at 6pm call mom'."
+        body = re.sub(r"^(?:to|that)\s+", "", body.strip(), flags=re.I).strip(" -:,.")
+        rem = self.store.add_reminder(body or "Reminder", when)
+        return f"Reminder set: {rem['text']} — {fmt_due(rem['at'])}."
 
     def _cmd_note(self, text: str, low: str) -> str | None:
         if low in ("note", "notes", "scratchpad"):

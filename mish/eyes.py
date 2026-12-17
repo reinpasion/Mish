@@ -196,7 +196,7 @@ class EyeEngine:
         self.emote, self.emote_until = None, 0.0
         self.orbit = 0.0
         self.last_ptr, self.last_ptr_move = None, 0.0
-        self.inertia = (0.0, 0.0),
+        self.inertia = (0.0, 0.0)
         self._mood = "chill"
     # ---- controls ----------------------------------------------------------------
     def configure(self, color=None, mood=None, shape=None):
@@ -483,7 +483,7 @@ def effective_eye_shape(saved_shape: str, annoyance: int, shape_pinned: bool = F
     """Use the profile's automatic silhouette or keep a Studio override."""
     if shape_pinned and is_eye_shape_pinned(saved_shape):
         return saved_shape
-    if profile in ("work", "chill"):
+    if profile == "chill":
         return "pill"
     tier = annoyance_tier(annoyance)
     if tier != "chill" and is_eye_shape_pinned(saved_shape):
@@ -506,6 +506,8 @@ class ProfileEyeEngine(EyeEngine):
         self._mask_from_y = self.MASK_LIFT
         self._mask_from_alpha = 1.0
         self._wake_until = 0.0
+        self._profile = "neutral"
+        self._shape_pinned = False
 
     @staticmethod
     def mask_bob(now: float) -> float:
@@ -561,20 +563,32 @@ class ProfileEyeEngine(EyeEngine):
         name = super()._resolve(now, context)
         if context["shape_pinned"] or now < self.temp_until or name not in _DEFAULT_EXPRESSIONS:
             return name
-        tier = context["mood_tier"]
-        if context["profile"] == "neutral" and tier != "chill":
-            return tier
+        if context["profile"] != "chill" and self._mood != "chill":
+            return self._mood
+        if context.get("focus"):
+            return "focus"
         return "idle"
 
+    def _goal_color(self, name: str):
+        if name == "idle" and not self._shape_pinned:
+            k = 0.9 if self._profile == "chill" else 1.0
+            return tuple(c * k for c in self.base_rgb)
+        return super()._goal_color(name)
+
     def update(self, now: float, context: dict):
+        dt = clamp(now - self.last_t, 0.001, 0.2)
+        self._profile = context.get("profile", "neutral")
+        self._shape_pinned = bool(context.get("shape_pinned"))
         woke = self._update_mask(now, bool(context.get("sleeping")))
         super().update(now, context)
         if woke:
             self.blink_t, self.blink_amt = None, 0.0
             self.next_blink = max(self.next_blink, self._wake_until)
-        if self.active == "idle" and not context["shape_pinned"] and now >= self.temp_until:
-            top, bot, slant = _IDLE_LIDS[context["profile"]]
-            self.p.update(top_l=top, top_r=top, bot_l=bot, bot_r=bot, sl_l=slant, sl_r=slant,
-                          arc_l=0.0, arc_r=0.0, ring=0.0, h=1.0)
-            k = 0.9 if context["profile"] == "chill" else 1.0
-            self.color = tuple(int(c * k) for c in self.base_rgb)
+        if self.active == "idle" and not self._shape_pinned and now >= self.temp_until:
+            top, bot, slant = _IDLE_LIDS[self._profile]
+            k = 1 - math.exp(-dt * 16)
+            for key, goal in (
+                ("top_l", top), ("top_r", top), ("bot_l", bot), ("bot_r", bot),
+                ("sl_l", slant), ("sl_r", slant),
+            ):
+                self.p[key] += (goal - self.p[key]) * k

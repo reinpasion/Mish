@@ -140,7 +140,7 @@ class Store:
 
     @staticmethod
     def _defaults() -> dict:
-        return {"tasks": [], "facts": {}, "chat_history": [], "stats": {},
+        return {"tasks": [], "reminders": [], "facts": {}, "chat_history": [], "stats": {},
                 "next_id": 1, "activity": [], "last_decay": None}
 
     def _load(self) -> tuple[dict, bool]:
@@ -172,6 +172,9 @@ class Store:
             needs_save = True
         elif not isinstance(facts, dict):
             data["facts"] = {}
+            needs_save = True
+        if not isinstance(data.get("reminders"), list):
+            data["reminders"] = []
             needs_save = True
         return data, needs_save
 
@@ -315,6 +318,67 @@ class Store:
             if task in self.data["tasks"]:
                 self.data["tasks"].remove(task)
                 self.save()
+
+    # ---- one-shot reminders (separate from tasks) ------------------------------
+    def reminders(self) -> list[dict]:
+        with self.lock:
+            items = [r.copy() for r in self.data.get("reminders", [])]
+        items.sort(key=lambda r: (_deadline_timestamp(r.get("at")) or float("inf"), r.get("id", 0)))
+        return items
+
+    def add_reminder(self, text: str, when: datetime) -> dict:
+        clean = text.strip()
+        with self.lock:
+            self._check_open()
+            rem = {
+                "id": self.data["next_id"],
+                "text": clean,
+                "at": when.isoformat(timespec="seconds"),
+                "created": now_iso(),
+            }
+            self.data["next_id"] += 1
+            self.data.setdefault("reminders", []).append(rem)
+            self.save()
+            return rem.copy()
+
+    def delete_reminder(self, ref: str | int) -> dict | None:
+        with self.lock:
+            self._check_open()
+            rems = self.data.get("reminders", [])
+            target = None
+            if isinstance(ref, int):
+                target = next((r for r in rems if r.get("id") == ref), None)
+            else:
+                ordered = sorted(rems, key=lambda r: (_deadline_timestamp(r.get("at")) or float("inf"), r.get("id", 0)))
+                token = ref.strip().lstrip("#").lower()
+                if token.isdigit():
+                    idx = int(token) - 1
+                    target = ordered[idx] if 0 <= idx < len(ordered) else None
+                elif token:
+                    target = next((r for r in ordered if token in r.get("text", "").lower()), None)
+            if target is not None:
+                rems.remove(target)
+                self.save()
+                return target.copy()
+            return None
+
+    def pop_due_reminders(self, now: float) -> list[dict]:
+        due: list[dict] = []
+        keep: list[dict] = []
+        with self.lock:
+            self._check_open()
+            rems = self.data.get("reminders", [])
+            for rem in rems:
+                ts = _deadline_timestamp(rem.get("at"))
+                if ts is not None and ts <= now:
+                    due.append(rem.copy())
+                else:
+                    keep.append(rem)
+            if due:
+                self.data["reminders"] = keep
+                self.save()
+        due.sort(key=lambda r: (_deadline_timestamp(r.get("at")) or 0.0, r.get("id", 0)))
+        return due
 
     def snooze_task(self, task_id: int) -> dict | None:
         with self.lock:

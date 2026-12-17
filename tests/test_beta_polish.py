@@ -128,3 +128,103 @@ def test_scratchpad_commands_stay_in_ram_without_model(dummy_mish, tmp_path, mon
     assert not list(tmp_path.glob("*scratch*"))
     dummy_mish.brain.load.assert_not_called()
     dummy_mish.brain.chat.assert_not_called()
+
+
+def test_windows_autostart_registry_helpers(monkeypatch):
+    from mish import win_utils
+
+    reg_store: dict[str, str] = {}
+
+    class FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(win_utils.winreg, "OpenKey", lambda *_a: FakeKey())
+    monkeypatch.setattr(win_utils.winreg, "CreateKeyEx", lambda *_a: FakeKey())
+    monkeypatch.setattr(win_utils.winreg, "QueryValueEx", lambda _k, name: (reg_store[name], 1) if name in reg_store else (_ for _ in ()).throw(FileNotFoundError()))
+    monkeypatch.setattr(win_utils.winreg, "SetValueEx", lambda _k, name, _r, _t, val: reg_store.__setitem__(name, val))
+    monkeypatch.setattr(win_utils.winreg, "DeleteValue", lambda _k, name: reg_store.pop(name) if name in reg_store else (_ for _ in ()).throw(FileNotFoundError()))
+
+    assert win_utils.get_autostart() is False
+    assert win_utils.set_autostart(True) is True
+    assert win_utils.get_autostart() is True
+    assert "mish.pyw" in reg_store["Mish"]
+    assert win_utils.set_autostart(False) is True
+    assert win_utils.get_autostart() is False
+
+
+def test_waterfox_and_browsers_are_not_misclassified_as_games():
+    from mish.win_utils import classify_detail, friendly_app_name
+
+    assert classify_detail("Waterfox", "waterfox.exe") == "neutral"
+    assert classify_detail("Minecraft OST - YouTube — Waterfox", "waterfox.exe") == "media"
+    assert classify_detail("steam-api - GitHub — Waterfox", "waterfox.exe") == "code"
+    assert classify_detail("Valorant patch notes - Reddit — Waterfox", "waterfox.exe") == "social"
+    assert classify_detail("Steam Store — Waterfox", "waterfox.exe") != "game"
+    assert friendly_app_name("YouTube — Waterfox", "waterfox.exe") == "YouTube"
+    assert friendly_app_name("Lab 4 Docs — Waterfox", "waterfox.exe") == "Lab 4 Docs"
+    assert classify_detail("Valorant", "VALORANT-Win64-Shipping.exe") == "game"
+    assert classify_detail("Steam", "steam.exe") == "game"
+
+
+def test_reminders_separate_from_tasks_persist_and_pop_once(dummy_mish, tmp_path):
+    from datetime import datetime, timedelta
+
+    hint = dummy_mish.handle_command("remind me check the rice")
+    assert "when" in hint.lower()
+    assert dummy_mish.store.reminders() == []
+
+    reply = dummy_mish.handle_command("remind me in 20m to check the rice")
+    assert "Reminder set: check the rice" in reply
+    assert dummy_mish.store.pending() == []
+    assert len(dummy_mish.store.reminders()) == 1
+    assert "check the rice" in dummy_mish.handle_command("reminders")
+
+    past = datetime.now() - timedelta(minutes=1)
+    dummy_mish.store.add_reminder("stretch", past)
+    due = dummy_mish.store.pop_due_reminders(datetime.now().timestamp())
+    assert [r["text"] for r in due] == ["stretch"]
+    assert dummy_mish.store.pop_due_reminders(datetime.now().timestamp()) == []
+
+    cancelled = dummy_mish.handle_command("cancel reminder 1")
+    assert "Cancelled reminder: check the rice" in cancelled
+    assert dummy_mish.store.reminders() == []
+    dummy_mish.brain.load.assert_not_called()
+    dummy_mish.brain.chat.assert_not_called()
+
+
+def test_profile_eye_mood_work_hysteresis_and_smooth_color():
+    from mish.eyes import ProfileEyeEngine, STATE_RGB, effective_eye_shape
+
+    eng = ProfileEyeEngine()
+    assert eng.inertia == (0.0, 0.0)
+    assert effective_eye_shape("pill", 45, False, profile="work") == "visor"
+    assert effective_eye_shape("pill", 85, False, profile="work") == "slim"
+    assert effective_eye_shape("pill", 30, False, profile="chill") == "pill"
+
+    now = eng.last_t + 0.05
+    base_ctx = {
+        "strike": False, "sleeping": False, "scared": False, "dizzy": False, "held": False,
+        "thinking": False, "listening": False, "focus": False, "idle_t": 0.0,
+        "profile": "work", "annoyance": 45, "mood_tier": "irritated", "shape_pinned": False,
+        "pointer": None, "face": (0, 0), "inertia": (0.0, 0.0),
+    }
+    eng.update(now, base_ctx)
+    assert eng.active == "irritated"
+
+    # Hysteresis: dropping to 38 (< 40 but >= 36) should hold "irritated" without flickering.
+    eng.update(now + 0.05, {**base_ctx, "annoyance": 38, "mood_tier": "chill"})
+    assert eng.active == "irritated"
+
+    # Dropping below hysteresis (30) relaxes; focus=True shows "focus".
+    eng.update(now + 0.10, {**base_ctx, "annoyance": 30, "mood_tier": "chill", "focus": True})
+    assert eng.active == "focus"
+
+    # Returning to idle glides color smoothly instead of snapping immediately to base_rgb.
+    eng.color = STATE_RGB["angry"]
+    eng.update(now + 0.13, {**base_ctx, "annoyance": 10, "mood_tier": "chill", "focus": False})
+    assert eng.active == "idle"
+    assert eng.color != eng.base_rgb and eng.color != STATE_RGB["angry"]

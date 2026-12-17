@@ -23,7 +23,7 @@ from .widgets import (
     Swatch,
     ToggleSwitch,
 )
-from .win_utils import clamp, cursor_pos, fmt_due, log, parse_when
+from .win_utils import clamp, cursor_pos, fmt_due, get_autostart, log, parse_when, set_autostart
 
 
 class _HudPanel(tk.Frame):
@@ -298,6 +298,14 @@ class CustomizeStudio(_HudPanel):
         self.mood_sw = ToggleSwitch(row, bool(s["mood"]), lambda v: self.change(mood=v), th, acc, bg=c["card"])
         self.mood_sw.pack(side="right")
 
+        card = self._card(body, "STARTUP")
+        srow = tk.Frame(card.body, bg=c["card"])
+        srow.pack(fill="x", pady=(6, 0))
+        tk.Label(srow, text="Start Mish with Windows", bg=c["card"], fg=c["text"], font=("Segoe UI", 9),
+                 anchor="w").pack(side="left")
+        self.autostart_sw = ToggleSwitch(srow, get_autostart(), self._toggle_autostart, th, acc, bg=c["card"])
+        self.autostart_sw.pack(side="right")
+
         card = self._card(body, "LOCAL MODEL")
         self.model_note = tk.Label(card.body, text="", bg=c["card"], fg=c["muted"], font=("Segoe UI", 9),
                                    anchor="w", justify="left", wraplength=310)
@@ -333,6 +341,10 @@ class CustomizeStudio(_HudPanel):
         self.s.reset()
         self.face.apply_theme()
         self.after_idle(self.rebuild)
+
+    def _toggle_autostart(self, enabled: bool):
+        if not set_autostart(bool(enabled)):
+            self.autostart_sw.set(get_autostart(), animate=False)
 
     def _slide(self, v):
         self.s.data["opacity"] = round(v / 100.0, 2)       # saved on mouse release, not on every pixel
@@ -788,10 +800,19 @@ class MishPanel(tk.Toplevel):
             self.home_status = tk.Label(page, bg=c["bg"], fg=c["text"],
                                         anchor="w", font=("Segoe UI", 11))
             self.home_status.pack(fill="x", pady=(0, 10))
-            for text, action in (("Chat", self.face.summon),
-                                 ("Scratchpad", self.face.toggle_scratchpad),
-                                 ("Stats", lambda: self.face.show_speech_bubble(self.face.mish.stats_text()))):
-                self._button(page, text, action).pack(anchor="w", pady=(0, 6))
+            btn_row = tk.Frame(page, bg=c["bg"])
+            btn_row.pack(fill="x", pady=(0, 14))
+            for i, (text, action) in enumerate((
+                ("Chat", self.face.summon),
+                ("Scratchpad", self.face.toggle_scratchpad),
+                ("Stats", lambda: self.face.show_speech_bubble(self.face.mish.stats_text())),
+            )):
+                self._button(btn_row, text, action).pack(side="left", padx=(0 if i == 0 else 8, 0))
+            tk.Label(page, text="REMINDERS", bg=c["bg"], fg=c["muted"],
+                     font=("Consolas", 8, "bold"), anchor="w").pack(fill="x", pady=(2, 6))
+            self.home_reminders = tk.Frame(page, bg=c["card"], highlightthickness=1,
+                                           highlightbackground=c["line"], padx=10, pady=8)
+            self.home_reminders.pack(fill="x")
             return page
 
         viewer = tk.Frame(page, bg=c["bg"])
@@ -860,7 +881,11 @@ class MishPanel(tk.Toplevel):
         if self.section == "Home":
             with mish.store.lock:
                 count = sum(not task["done"] for task in mish.store.data["tasks"])
-            self.home_status.configure(text=f"{count} pending task{'s' if count != 1 else ''}")
+            rems = mish.store.reminders()
+            self.home_status.configure(
+                text=f"{count} pending task{'s' if count != 1 else ''} · {len(rems)} reminder{'s' if len(rems) != 1 else ''}"
+            )
+            self._render_home_reminders(rems)
         elif self.section == "Memory":
             with mish.store.lock:
                 facts = tuple(mish.store.data["facts"])
@@ -874,3 +899,30 @@ class MishPanel(tk.Toplevel):
             self.pages["Tasks"].refresh()
         elif self.section == "Connections":
             self.pages["Connections"]._run_hub_task()
+
+    def _render_home_reminders(self, rems: list[dict]):
+        box = getattr(self, "home_reminders", None)
+        if box is None or not box.winfo_exists():
+            return
+        for child in box.winfo_children():
+            child.destroy()
+        c = self.c
+        if not rems:
+            tk.Label(box, text="No active reminders. Try Alt+M -> remind me in 20m ...",
+                     bg=c["card"], fg=c["muted"], font=("Segoe UI", 9), anchor="w").pack(fill="x")
+            return
+        for rem in rems[:8]:
+            row = tk.Frame(box, bg=c["card"])
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=f"{rem['text']}  ({fmt_due(rem['at'])})", bg=c["card"], fg=c["text"],
+                     font=("Segoe UI", 9), anchor="w").pack(side="left", fill="x", expand=True)
+            cancel = tk.Label(row, text="\u00d7", bg=c["card"], fg=c["muted"], font=("Segoe UI", 11),
+                              cursor="hand2", padx=4)
+            cancel.pack(side="right")
+            cancel.bind("<Button-1>", lambda _e, rid=rem["id"]: self._cancel_home_reminder(rid))
+            cancel.bind("<Enter>", lambda _e, w=cancel: w.configure(fg=c["rose"]))
+            cancel.bind("<Leave>", lambda _e, w=cancel: w.configure(fg=c["muted"]))
+
+    def _cancel_home_reminder(self, rid: int):
+        self.face.mish.store.delete_reminder(rid)
+        self.refresh()

@@ -701,6 +701,9 @@ class Mish(CannedReplies, CommandRouting, CompanionInference):
                              or (idle < elapsed and last_idle + elapsed - idle >= IDLE_PAUSE))
                 paused = self.nudges_paused
                 last_poll = None if paused else (now, idle)
+                for rem in self.store.pop_due_reminders(now):
+                    self._play_chime(True)
+                    self.say(f"Reminder: {rem['text']}", toast=True, expr="surprised")
                 self.store.run_daily_decay()
                 if not paused and idle < IDLE_PAUSE:
                     ready = self.store.due_for_nag(now, reset=reset)

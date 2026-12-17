@@ -14,6 +14,7 @@ import sys
 import time
 import win32gui
 import win32process
+import winreg
 from PIL import Image
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,48 @@ from pathlib import Path
 from .config import APP_DIR, FILE_CHAR_LIMIT, FILE_READ_BYTES, SLACK_KEYWORDS, TEXT_EXTS, WORK_KEYWORDS
 from .local_io import log, now_iso
 from .store import _LegacyStore as Store
+
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_NAME = "Mish"
+
+
+def _startup_command() -> str:
+    exe = Path(sys.executable).resolve()
+    if getattr(sys, "frozen", False):
+        return f'"{exe}"'
+    pyw = exe.with_name("pythonw.exe")
+    runner = pyw if pyw.is_file() else exe
+    launcher = (APP_DIR / "mish.pyw").resolve()
+    return f'"{runner}" "{launcher}"'
+
+
+def get_autostart() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, _RUN_NAME)
+            return bool(isinstance(val, str) and val.strip())
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        log("autostart read failed:", repr(error))
+        return False
+
+
+def set_autostart(enabled: bool) -> bool:
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, _RUN_NAME, 0, winreg.REG_SZ, _startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, _RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError as error:
+        log("autostart update failed:", repr(error))
+        return False
 
 
 def clamp(v, lo, hi):
@@ -187,13 +230,17 @@ _DETAIL_RULES = (
 
 def classify_detail(title: str, app: str) -> str:
     """'game' | 'media' | 'social' | 'code' | 'work' | 'neutral'.
-    The exe name is checked first, so 'steam-api.py - Visual Studio Code' is code, not a game."""
+    The exe name is checked first, so 'steam-api.py - Visual Studio Code' is code, not a game.
+    Browsers are never classified as 'game' from a tab title."""
     app_l = (app or "").lower()
+    is_browser = app_l.removesuffix(".exe") in _BROWSER_EXES or bool(_BROWSER_SUFFIX.match((title or "").strip()))
     blob = f"{title or ''} {app_l}".lower()
     for text in (app_l, blob):
         if not text.strip():
             continue
         for label, rx in _DETAIL_RULES:
+            if is_browser and label == "game":
+                continue
             if rx.search(text):
                 return label
     if any(k in blob for k in SLACK_KEYWORDS):        # legacy lists keep old behaviour (anime, 9gag, vortex...)
@@ -203,10 +250,16 @@ def classify_detail(title: str, app: str) -> str:
     return "neutral"
 
 
-_BROWSER_EXES = {"chrome", "msedge", "firefox", "zen", "brave", "opera", "opera_gx", "vivaldi", "arc", "chromium"}
+_BROWSER_EXES = {
+    "chrome", "msedge", "firefox", "waterfox", "librewolf", "floorp",
+    "zen", "brave", "opera", "opera_gx", "vivaldi", "arc", "chromium",
+}
 
 
-_BROWSER_NAMES = r"(?:Google Chrome|Microsoft\W{0,3}Edge|Mozilla Firefox|Zen Browser|Brave|Opera(?: GX)?|Vivaldi|Arc|Chromium)"
+_BROWSER_NAMES = (
+    r"(?:Google Chrome|Microsoft\W{0,3}Edge|Mozilla Firefox|Waterfox|LibreWolf|Floorp|"
+    r"Zen Browser|Brave|Opera(?: GX)?|Vivaldi|Arc|Chromium)"
+)
 
 
 _BROWSER_SUFFIX = re.compile(rf"^(?P<page>.*)\s+[-\u2013\u2014]\s+{_BROWSER_NAMES}\s*$", re.I)
